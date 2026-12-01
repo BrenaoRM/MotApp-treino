@@ -116,13 +116,19 @@ def _casamentos(frase, fatos, periodo_vigente, mes_atual, ano_atual):
 
 
 def _datar(texto, mes_atual, ano_atual):
-    """"mês passado" vira o mês anterior, "ano passado" o ano anterior e o ano de hoje depois do mês some."""
+    """
+    "mês passado" vira o mês anterior e "este mês" o mês aberto; "ano passado" o ano anterior e "este ano" o de hoje;
+    o ano de hoje depois do mês some.
+    """
     ano, mes = (int(x) for x in mes_atual.split("-"))
     ano_atual = ano_atual or ano
     anterior_ano, anterior_mes = (ano - 1, 12) if mes == 1 else (ano, mes - 1)
     anterior = _MESES[anterior_mes - 1] + ("" if anterior_ano == ano_atual else " de %d" % anterior_ano)
     texto = re.sub(r"\b(%s) de %d\b" % ("|".join(_MESES), ano_atual), r"\1", texto)
     texto = re.sub(r"\b(?:mes passado|ultimo mes)\b", anterior, texto)
+    aberto = _MESES[mes - 1] + ("" if ano == ano_atual else " de %d" % ano)
+    texto = re.sub(r"\b(?:neste|nesse|deste|desse|este|esse) mes\b", aberto, texto)
+    texto = re.sub(r"\b(?:neste|nesse|deste|desse|este|esse) ano\b", str(ano_atual), texto)
     return re.sub(r"\bano (?:passado|anterior)\b", str(ano - 1), texto)
 
 

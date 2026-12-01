@@ -1,6 +1,8 @@
 """Gerador de conversas do contrato 5, com um professor falso."""
 import json
 import random
+import re
+import threading
 
 import pytest
 
@@ -259,16 +261,6 @@ def test_comparacao_que_o_resultado_traz_passa():
     assert gc.avaliar("Em outubro foram R$ 320 em Lazer, acima da média de R$ 200.", base, "2026-11", 2026) is None
 
 
-@pytest.mark.parametrize("fala,serve", [
-    ("Confira o cartão antes de salvar.", True),
-    ("Anotei no cartão, é só confirmar.", True),
-    ("Você gastou 18 reais, que está dentro do seu limite. Não há problema.", False),
-    ("Ótimo lanche!", False),
-])
-def test_ao_anotar_um_gasto_a_ia_so_pede_para_conferir(fala, serve):
-    assert (gerar(["gasto"], Professor(assistente=lambda p: fala)) is not None) is serve
-
-
 def test_so_uma_explicacao_por_consulta():
     professor = Professor()
     for semente in range(40):
@@ -326,12 +318,6 @@ def test_conselho_geral_pode_falar_em_orcamento():
 def test_resposta_ou_mensagem_repetida_na_mesma_conversa_e_recusada():
     assert gerar(["leve", "leve"], Professor(assistente=lambda p: "Tudo ótimo por aqui!")) is None
     assert gerar(["leve", "geral"], Professor(pessoa=lambda p: "e ai, tudo certo?")) is None
-
-
-@pytest.mark.parametrize("fala", ["O gasto de R$ 18 no cartão está confirmado?", "Você fez o gasto com o cartão Inter?",
-                                  "Confira a fatura do cartão Nubank."])
-def test_confirmacao_de_gasto_nao_pergunta_nem_fala_de_outro_cartao(fala):
-    assert gerar(["gasto"], Professor(assistente=lambda p: fala)) is None
 
 
 def test_gasto_anotado_e_um_aviso_nao_uma_pergunta():
@@ -688,4 +674,272 @@ def test_motivo_inventado_e_recusado(tipo, fala):
 ])
 def test_explicar_conceito_ou_dizer_que_nao_sabe_continua_valendo(tipo, fala):
     assert gerar([tipo], Professor(assistente=lambda p: fala)) is not None
+
+
+# ---------------------------------------------------------------- antes da geração completa: nada de conversa inteira no lixo
+
+class FalhaNoComeco(Professor):
+    """As primeiras [n] falas da assistente saem vazias (uma troca inteira falha quando n = TENTATIVAS)."""
+
+    def __init__(self, n):
+        super().__init__()
+        self.faltam = n
+
+    def __call__(self, pedido, seed):
+        if pedido.papel == "assistente" and self.faltam:
+            self.faltam -= 1
+            return ""
+        return super().__call__(pedido, seed)
+
+
+def test_so_a_troca_que_falhou_e_repetida():
+    c = gerar(["consulta", "consulta"], FalhaNoComeco(gc.TENTATIVAS))
+    assert c and len(c["trocas"]) == 2
+    # nada da tentativa que falhou fica na conversa: um turno da pessoa e uma consulta por troca
+    assert texto(c).count("<|im_start|>user") == len([p for p in texto(c).split("<|im_start|>user")[1:]]) == 2 + texto(c).count("<tool_response>")
+    for troca in c["trocas"]:
+        assert texto(c).count(troca["pergunta"]) >= 1
+    assert treinados(c).count("<tool_call>") == 2
+
+
+def test_troca_que_nunca_passa_ainda_derruba_a_conversa():
+    assert gerar(["consulta"], FalhaNoComeco(gc.TENTATIVAS * gc.TENTATIVAS_POR_TROCA)) is None
+    assert gerar(["consulta"], FalhaNoComeco(gc.TENTATIVAS * (gc.TENTATIVAS_POR_TROCA - 1))) is not None
+
+
+def test_resposta_repetida_demais_na_geracao_e_pedida_de_novo():
+    n = {"v": 0}
+
+    def aceita(r):
+        n["v"] += 1
+        return n["v"] > 1
+
+    assert gc.montar_conversa(CENARIO, ["consulta"], Professor(), random.Random(1), aceita=aceita)
+    assert n["v"] >= 2
+    assert gc.montar_conversa(CENARIO, ["consulta"], Professor(), random.Random(1), aceita=lambda r: False) is None
+
+
+def test_limites_de_repeticao_crescem_com_o_tamanho_da_geracao():
+    pequeno, perguntas = gc.filtros(50)
+    assert (pequeno.limite, pequeno.iguais_ate, perguntas.limite) == (30, 1, 6)
+    grande, perguntas = gc.filtros(4800)
+    assert (grande.limite, grande.iguais_ate, perguntas.limite) == (240, 8, 320)
+    assert perguntas.iguais_ate == 8 and perguntas.palavras == 2
+
+
+def test_frase_identica_pode_repetir_ate_o_limite_proprio():
+    filtro = gc.Repeticao(limite=30, iguais_ate=2)
+    longa = "Em outubro você gastou trezentos reais com lazer e nada mais que isso."
+    for _ in range(2):
+        assert filtro.aceita([longa])
+        filtro.usar([longa])
+    assert not filtro.aceita([longa])
+
+
+def test_frase_curta_de_rotina_nao_conta_no_comeco():
+    filtro = gc.Repeticao(limite=1, iguais_ate=5, curta=8)
+    filtro.usar(["O app não mostra essa informação aí."])
+    assert filtro.aceita(["O app não mostra essa informação ainda."])
+    longa = "O app não mostra esse tipo de informação para ninguém por enquanto, tá?"
+    filtro.usar([longa])
+    assert not filtro.aceita(["O app não mostra o rendimento de nenhum investimento seu por aqui."])
+
+
+def test_sem_o_parametro_frase_curta_continua_contando_no_comeco():
+    filtro = gc.Repeticao(limite=1)
+    filtro.usar(["Em outubro foram R$ 1."])
+    assert not filtro.aceita(["Em outubro foram R$ 2."])
+
+
+def test_conversa_lenta_nao_segura_as_outras(tmp_path, monkeypatch):
+    cenarios = tmp_path / "cenarios.jsonl"
+    cenarios.write_text(json.dumps(CENARIO, ensure_ascii=False) + "\n", encoding="utf-8")
+    trava, muitas, n, esperou = threading.Lock(), threading.Event(), {"v": 0}, {}
+
+    def falsa(cenario, tipos, professor, rnd, aceita=None, abre=None):
+        with trava:
+            n["v"] += 1
+            eu = n["v"]
+        if eu == 1:
+            esperou["ok"] = muitas.wait(5)
+        elif eu >= 20:
+            muitas.set()
+        return {"cenario": 0, "perfil": "x", "hoje": "2026-11-20", "partes": [],
+                "trocas": [{"tipo": "leve", "pergunta": "p%d" % eu, "chamada": None, "resposta": "resposta número %d" % eu,
+                            "dados": None}]}
+
+    monkeypatch.setattr(gc, "montar_conversa", falsa)
+    gc.gerar(cenarios, tmp_path / "c.jsonl", 25, Professor(), workers=3, log=lambda s: None)
+    assert esperou["ok"], "as outras conversas ficaram paradas esperando a lenta"
+    assert len((tmp_path / "c.jsonl").read_text(encoding="utf-8").splitlines()) == 25
+
+
+# ---------------------------------------------------------------- antes da geração completa: falhas que jogavam trabalho fora
+
+def test_gasto_usa_frase_pronta_sem_chamar_o_professor():
+    papeis = []
+
+    def professor(pedido, seed):
+        papeis.append(pedido.papel)
+        return Professor()(pedido, seed)
+
+    c = gc.montar_conversa(CENARIO, ["gasto"], professor, random.Random(1))
+    assert c["trocas"][0]["resposta"] in gc.FRASES_DE_GASTO and set(papeis) == {"pessoa"}
+    assert c["trocas"][0]["resposta"] in treinados(c)
+
+
+def test_frases_de_gasto_sao_variadas_e_pedem_para_conferir():
+    assert len(gc.FRASES_DE_GASTO) >= 16 and len(set(gc.FRASES_DE_GASTO)) == len(gc.FRASES_DE_GASTO)
+    for frase in gc.FRASES_DE_GASTO:
+        assert re.search(r"confir|confer|salvar|revise|olh", frase, re.IGNORECASE), frase
+        # não afirma que salvou, não pergunta, não julga o gasto
+        assert not re.search(r"\?|registrei|salvei|foi salvo|fatura|limite|or[cç]amento", frase, re.IGNORECASE), frase
+        assert len(frase.split()) <= 12, frase
+
+
+def test_dado_vazio_chega_ao_professor():
+    vistos = []
+
+    def professor(pedido, seed):
+        if pedido.papel == "assistente" and pedido.chamada:
+            vistos.append(pedido.usuario)
+            return pedido.chamada["resultado"]["frase"]
+        return Professor()(pedido, seed)
+
+    so_vazias = dict(CENARIO, chamadas=[c for c in CENARIO["chamadas"] if c["f"] == "metas"])
+    for semente in range(8):
+        gc.montar_conversa(so_vazias, ["sem_dado"], professor, random.Random(semente))
+    assert vistos and all("Você não tem metas cadastradas." in v and "RESUMO (valores" not in v for v in vistos)
+
+
+@pytest.mark.parametrize("fala", [
+    "Se você tem o dinheiro, tanto faz pagar à vista ou parcelar.",
+    "A regra divide o que se ganha em três partes. Você já pensou em testar?",
+    "Quando você tem uma reserva, imprevistos pesam menos.",
+])
+def test_conselho_geral_com_se_voce_tem_continua_valendo(fala):
+    assert gerar(["geral"], Professor(assistente=lambda p: fala)) is not None
+
+
+@pytest.mark.parametrize("resposta", [
+    "Se não pagar a fatura inteira, o que falta vira dívida.",
+    "Para essa meta falta pouco.",
+    "É um erro comum parcelar tudo.",
+])
+def test_falta_e_erro_sao_palavras_normais(resposta):
+    assert gc.avaliar(resposta, DADO, "2026-11", 2026, livre=True) is None
+
+
+@pytest.mark.parametrize("resposta", ["O retorno foi FALTA periodo.", "Deu ERRO na consulta."])
+def test_palavra_interna_da_ferramenta_continua_recusada(resposta):
+    assert gc.avaliar(resposta, DADO, "2026-11", 2026, livre=True) == "bastidor"
+
+
+def test_dizer_que_o_app_nao_tem_por_isso_continua_valendo():
+    fala = "Isso eu não sei, porque o app não tem essa informação."
+    assert gerar(["leve"], Professor(assistente=lambda p: fala)) is not None
+
+
+def test_instrucoes_de_continuacao_e_de_simulacao():
+    vistos = {}
+
+    def professor(pedido, seed):
+        if pedido.papel == "assistente":
+            vistos.setdefault((pedido.tipo, (pedido.chamada or {}).get("f")), pedido.usuario)
+        return Professor()(pedido, seed)
+
+    so_simular = dict(CENARIO, chamadas=[c for c in CENARIO["chamadas"] if c["f"] == "simular"])
+    gc.montar_conversa(so_simular, ["consulta", "acompanhamento"], professor, random.Random(1))
+    assert "iria" in vistos[("consulta", "simular")]
+    assert 'não use "porque"' in vistos[("acompanhamento", None)]
+
+
+# ---------------------------------------------------------------- erros lidos na medição de 200 conversas
+
+@pytest.mark.parametrize("resposta,motivo", [
+    ("Entendi, tudo bem. Vou te ligar assim que puder.", "promessa"),
+    ("Você quer ver o desgaste por categoria?", "portugues"),
+    ("Deseja criar uma meta para esse categoria?", "portugues"),
+    ("Sugiro que você separa um valor assim que receber.", "portugues"),
+    ("A inflação faz com que o dinheiro perdendo poder de compra.", "portugues"),
+    ("Em maio, o Lazer gastou R$ 20.", "sujeito"),
+    ("A categoria Comida gastou pouco.", "sujeito"),
+])
+def test_erros_da_medicao_sao_recusados(resposta, motivo):
+    assert gc.avaliar(resposta, DADO, "2026-11", 2026, nomes=["Lazer", "Comida"], livre=True) == motivo
+
+
+@pytest.mark.parametrize("resposta", [
+    "Sugiro que você separe um valor assim que receber.",
+    "Com Lazer você gastou pouco.",
+    "Isso gera desgastes no orçamento.",
+])
+def test_frases_parecidas_com_os_erros_da_medicao_continuam_valendo(resposta):
+    assert gc.avaliar(resposta, DADO, "2026-11", 2026, nomes=["Lazer", "Comida"], livre=True) is None
+
+
+@pytest.mark.parametrize("tipo,fala", [
+    ("consulta", "Em outubro foram R$ 320 em Lazer. Veja clicando em Relatório."),
+    ("resumo", "Em novembro você gastou R$ 900. Selecione o mês para ver mais."),
+    ("consulta", "Em outubro foram R$ 320 em Lazer, ainda dentro da meta."),
+    ("resumo", "Em novembro você gastou R$ 900. Quer ajustar a meta de compras?"),
+])
+def test_tela_e_meta_inventadas_sao_recusadas(tipo, fala):
+    assert gerar([tipo], Professor(assistente=lambda p: fala)) is None
+
+
+def test_meta_vale_quando_o_dado_fala_de_meta():
+    com_meta = dict(CENARIO, chamadas=[chamada("metas", {}, fato(
+        "Metas: a meta Moto tem R$ 300.", [("Moto", "reais", "300")]))])
+    fala = Professor(assistente=lambda p: "A meta Moto tem R$ 300.")
+    assert gc.montar_conversa(com_meta, ["consulta"], fala, random.Random(1)) is not None
+
+
+@pytest.mark.parametrize("mensagem,vale", [
+    ("e como foi os ultimos 3 meses?", False),
+    ("quanto gastei em maio?", False),
+    ("e o lazer?", False),
+    ("e a fatura do nubank", False),
+    ("e as metas?", False),
+    ("por que isso?", True),
+    ("isso é muito?", True),
+    ("o que eu faço entao?", True),
+])
+def test_explicacao_nao_aceita_pergunta_nova_sem_consulta(mensagem, vale):
+    def pessoa(pedido):
+        return mensagem if pedido.tipo == "acompanhamento" else mensagem_padrao(pedido)
+
+    mensagem_padrao = Professor().pessoa
+    so_uma = dict(CENARIO, chamadas=CENARIO["chamadas"][:1])  # sem chamada vizinha: a continuação é uma explicação
+    c = gc.montar_conversa(so_uma, ["consulta", "acompanhamento"], Professor(pessoa=pessoa), random.Random(1))
+    assert (c is not None) is vale
+
+
+def test_o_exemplo_que_virava_bordao_saiu():
+    assert not any("mais uma coisa" in e for e in gc.EXEMPLOS)
+
+
+@pytest.mark.parametrize("tipo,pergunta,fala", [
+    ("consulta", "me diz quanto foi lazer mes passado", "Quer saber do Lazer? Em outubro foram R$ 320 em Lazer."),
+    ("leve", "essa grana é boa, e o futebol?", "Essa grana é boa, né? E aí, como tá o futebol?"),
+    ("leve", "e aí, tudo bem?", "E aí, tudo bem?"),
+])
+def test_resposta_que_devolve_a_pergunta_e_recusada(tipo, pergunta, fala):
+    base = Professor().pessoa
+    professor = Professor(pessoa=lambda p: pergunta if tipo == "leve" else base(p), assistente=lambda p: fala)
+    assert gerar([tipo], professor) is None
+
+
+@pytest.mark.parametrize("tipo,fala", [
+    ("leve", "Que filme foi esse?"),
+    ("leve", "Oi! Como posso ajudar?"),
+    ("consulta", "Em outubro foram R$ 320 em Lazer. Quer ver outro mês?"),
+])
+def test_pergunta_propria_continua_valendo(tipo, fala):
+    assert gerar([tipo], Professor(assistente=lambda p: fala)) is not None
+
+
+@pytest.mark.parametrize("resposta", ["Nosso balanço mostra R$ 900.", "Você perguntou por quê, e não há dados."])
+def test_falar_em_nosso_ou_repetir_que_a_pessoa_perguntou_e_recusado(resposta):
+    assert gc.avaliar(resposta, DADO, "2026-11", 2026, livre=True) == "pessoa"
 

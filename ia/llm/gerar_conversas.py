@@ -15,7 +15,7 @@ import random
 import re
 import sys
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +34,17 @@ TIPOS = ["consulta", "acompanhamento", "resumo", "geral", "leve", "falta", "gast
 PESOS = [5000, 2500, 2000, 1500, 800, 2000, 500, 600]
 TAMANHOS = ([1, 2, 3, 4, 5, 6], [25, 25, 20, 15, 10, 5])
 MAX_RESPOSTA = 600
+# uma troca que falha é refeita sozinha; descartar a conversa inteira fazia as longas quase sumirem
+TENTATIVAS_POR_TROCA = 6
+# o app só mostra o cartão de confirmação: o professor escrevia "você confirmou?", então estas frases são do script
+FRASES_DE_GASTO = (
+    "Confira os dados e toque em salvar.", "Veja se está certo e toque em salvar.", "Dá uma conferida antes de salvar.",
+    "Pode conferir e salvar.", "Montei o lançamento; confira antes de salvar.", "Confira o valor e a categoria.",
+    "Está pronto para você conferir.", "Revise o lançamento e toque em salvar.", "Olha se está tudo certo e confirme.",
+    "Só falta você conferir e salvar.", "Preparei o cartão; é só conferir.", "Confirme os dados para salvar.",
+    "Confere aí e toque em salvar.", "Anote conferido: toque em salvar.", "Antes de salvar, confira os dados.",
+    "Se estiver certo, é só salvar.", "Dá uma olhada e confirme o lançamento.", "Pronto para conferir e salvar.",
+)
 # o professor roda com 2.048 tokens por conversa em paralelo: o que vai no prompt é cortado
 DADO_PARA_O_JUIZ = 900
 SEM_APROVAR_ANTES_DE_PARAR = 400
@@ -43,7 +54,7 @@ TENTATIVAS = 3
 
 _BASTIDOR = re.compile(
     r"\*\*|<|\bfun[cç][aã]o|\bfun[cç][oõ]es|\bferramenta|\b(no|do|pelo|segundo o|conforme o) resumo\b|\bfatos?\b"
-    r"|conforme os dados|\bresultados?\b|\bFALTA\b|\bERRO\b|\bjson\b|\bcomo (uma )?(ia|intelig[eê]ncia artificial)\b", re.IGNORECASE)
+    r"|conforme os dados|\bresultados?\b|(?-i:\bFALTA\b|\bERRO\b)|\bjson\b|\bcomo (uma )?(ia|intelig[eê]ncia artificial)\b", re.IGNORECASE)
 _NUMERO = re.compile(r"[0-9]+(?:\.[0-9]{3})*(?:,[0-9]+)?")
 # palavras que comparam com algo; só valem se o que foi consultado falar disso
 _AFIRMA = re.compile(r"\b(costum\w*|habitual|usual|normal|padr[aã]o|m[eé]dia|esperado|previsto|limite|or[cç]amento|reserva)\b",
@@ -56,12 +67,11 @@ _COMPARACAO = re.compile(r"\b(maior|menor|mais|menos)\b[^.!?]{0,30}\bque\b", re.
 _HA_COMPARACAO = re.compile(r"a mais|a menos|acima|abaixo|maior|menor|mais que|menos que|mais do que|menos do que", re.IGNORECASE)
 _APOIO = (("reserva", r"reserva"), ("m", r"m[eé]dia"), ("limite", r"or[cç]amento|limite|estourado"), ("or", r"or[cç]amento|limite|estourado"),
           ("esperado", r"previs|estimativa"), ("previsto", r"previs|estimativa"), ("", r"padr[aã]o|costume|comum|t[ií]pico"))
-_GASTO_PEDE = re.compile(r"\b(confira|confere|confirm[ae]r?|conferir|salvar|toque em)\b", re.IGNORECASE)
-_GASTO_NAO = re.compile(r"\?|fatura|dentro|acima|abaixo|limite|padr[aã]o|or[cç]amento|problema|\b(registrei|salvei)\b"
-                        r"|j[aá] (anotei|registrei|salvei)|foi (salvo|registrado)", re.IGNORECASE)
-_LINGUA = re.compile(r"\b(um|uma|o|esse|este) afazeres\b|\bafaz(?!eres?\b)\w*", re.IGNORECASE)
+_LINGUA = re.compile(r"\b(um|uma|o|esse|este) afazeres\b|\bafaz(?!eres?\b)\w*|\bdesgaste\b|\bque voc[eê] separa\b"
+                     r"|\b(esse|este|nesse|neste) (categoria|fatura|meta|tarefa|reserva)\b|\bfaz com que [^.]{0,30}\bperdendo\b",
+                     re.IGNORECASE)
 _CADA = re.compile(r"\bcada(?: um| uma)?(?=[\s]*[.,;!?]|$)", re.IGNORECASE)
-_USO_DO_APP = re.compile(r"\b(acess[ea] o app|no app\b|do app\b|v[aá] (para|em|na|no)\b|na se[cç][aã]o|se[cç][aã]o de|na aba|na tela)",
+_USO_DO_APP = re.compile(r"\b(acess[ea] o app|no app\b|do app\b|v[aá] (para|em|na|no)\b|na se[cç][aã]o|se[cç][aã]o de|na aba|na tela|clic\w+|selecion\w+|no menu\b|bot[aã]o\b)",
                          re.IGNORECASE)
 _TEMPO_PASSADO = re.compile(r"m[eê]s passado|(este|esse|neste|nesse) m[eê]s|no per[ií]odo|foram (aplicados|cobrados)"
                             r"|\bem (janeiro|fevereiro|mar[cç]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\b",
@@ -69,17 +79,27 @@ _TEMPO_PASSADO = re.compile(r"m[eê]s passado|(este|esse|neste|nesse) m[eê]s|no
 # concordar com o que a pessoa achou ("está lá em cima") sem um dado que diga isso
 _AVALIA = re.compile(r"\b(l[aá] em cima|est[aá] (muito )?(alto|alta|baixo|baixa|caro|cara|barato|barata))\b", re.IGNORECASE)
 _INGLES = re.compile(r"\b(else|anything|something|the|and|you|your|please|sorry|thanks|however|also)\b", re.IGNORECASE)
-_TERCEIRA_PESSOA = re.compile(r"\ba pessoa\b|\bo usu[aá]rio\b", re.IGNORECASE)
+_TERCEIRA_PESSOA = re.compile(r"\ba pessoa\b|\bo usu[aá]rio\b|\bnoss[oa]s?\b|\bvoc[eê] perguntou\b", re.IGNORECASE)
 # o app não manda aviso, lembrete nem arquivo pelo chat
-_PROMESSA = re.compile(r"(?<!n[aã]o )\b(vou|irei|posso) (te |lhe )?(avisar|lembrar|notificar|enviar|mandar)\b"
+_PROMESSA = re.compile(r"(?<!n[aã]o )\b(vou|irei|posso) (te |lhe )?(avisar|lembrar|notificar|enviar|mandar|ligar)\b"
                        r"|\bque eu (te |lhe )?(avise|lembre|notifique|envie|mande)\b|\b(avisarei|lembrarei|enviarei)\b|\bte aviso\b",
                        re.IGNORECASE)
+# metas só aparecem quando o dado fala delas; "dentro da meta" e "a meta de compras" eram inventadas
+_META = re.compile(r"\bmetas?\b", re.IGNORECASE)
+# numa explicação não há consulta: período ou assunto novo na mensagem pediria uma, e a IA respondia sem consultar
+_PEDE_OUTRO = re.compile(r"\b(mes|meses|ano|semana|ontem|hoje|ultimos|janeiro|fevereiro|marco|abril|maio|junho|julho|agosto"
+                         r"|setembro|outubro|novembro|dezembro|fatura|cartao|cartoes|metas?|orcamentos?|salario|saldo|agenda"
+                         r"|parcelas?|parceladas?|investimentos?)\b")
 _MOTIVO = re.compile(r"\bporque\b|\bpor causa\b|\bpor conta d|\bdevido a|\bem raz[aã]o d|\bpor fatores\b", re.IGNORECASE)
-_NAO_MOSTRA_PORQUE = re.compile(r"\bn[aã]o (\w+ ){0,3}porque\b", re.IGNORECASE)
+_NAO_MOSTRA_PORQUE = re.compile(r"\bn[aã]o (\w+ ){0,3}porque\b"
+                               r"|\bporque (o app |ele |eu )?n[aã]o (tem|tenho|mostra|h[aá]|guarda|recebe|acessa|consigo)\b",
+                               re.IGNORECASE)
 _BORDAO = re.compile(r"\b(deseja|quer) ver mais detalhes", re.IGNORECASE)
 _JA_ACONTECEU = re.compile(r"\b(economizou|caiu|reduziu|diminuiu|ficou)\b", re.IGNORECASE)
 # numa conversa sem consulta, falar do que a pessoa tem ou fez é inventar
-_SOBRE_A_PESSOA = re.compile(r"\bvoc[eê] (j[aá]|tem|teve|est[aá]|[eé]|gastou|recebeu|pagou)(?!\w)", re.IGNORECASE)
+# "se você tem dinheiro" e "você já pensou?" são conselho, não afirmação sobre a pessoa
+_SOBRE_A_PESSOA = re.compile(r"(?<!\bse )(?<!\bcaso )(?<!\bquando )\bvoc[eê] (j[aá](?! (pensou|considerou|conhece|ouviu|sabe|parou"
+                             r"|testou|tentou))|tem|teve|est[aá]|[eé]|gastou|recebeu|pagou)(?!\w)", re.IGNORECASE)
 _NAO_SABE = re.compile(r"n[aã]o (tem|tenho|consigo|mostra|informa|guarda|sei|d[aá])", re.IGNORECASE)
 SEM_DADOS_DA_PESSOA = ("leve", "geral")
 ASSUNTO_DO_RESUMO = {
@@ -110,7 +130,7 @@ ESTILOS = ("tudo em minúsculas e sem acento", "com gíria e bem informal", "com
 # só o jeito de falar, sem assunto: o professor copiava o assunto dos exemplos
 EXEMPLOS = (
     "oi, tudo certo por ai?", "valeu demais!", "pode ser mais claro?", "ta, entendi", "serio isso?", "po, nem sabia",
-    "nossa", "hm entendi", "show, obrigado", "ah e mais uma coisa", "deixa eu ver",
+    "nossa", "hm entendi", "show, obrigado", "deixa eu ver",
 )
 
 SISTEMA_PESSOA = (
@@ -342,6 +362,9 @@ def avaliar(resposta, citaveis, mes_atual, ano, obrigatorio=None, nomes=(), livr
         return "afirmacao"
     if any(m.group(0).lower() not in trazido.lower() for m in _INGLES.finditer(resposta)):
         return "ingles"
+    if any(re.search(r"\b(o|a|os|as) (categoria )?\"?%s\"? (n[aã]o |s[oó] )?gast(ou|aram)\b" % re.escape(n), resposta, re.IGNORECASE)
+           for n in nomes):
+        return "sujeito"
     if _TERCEIRA_PESSOA.search(resposta):
         return "pessoa"
     if _PROMESSA.search(resposta):
@@ -378,25 +401,39 @@ def avaliar(resposta, citaveis, mes_atual, ano, obrigatorio=None, nomes=(), livr
 
 
 class Repeticao:
-    """Recusa resposta já usada ou com um começo repetido demais; perguntas curtas podem repetir."""
+    """
+    Recusa resposta repetida além de [iguais_ate] vezes ou com um começo usado [limite] vezes; perguntas curtas podem
+    repetir. Frases de até [curta] palavras são de rotina: não contam no começo e se repetem até [limite] vezes.
+    """
 
-    def __init__(self, limite=30, palavras=4):
-        self.limite, self.palavras, self.iguais, self.comecos = limite, palavras, set(), Counter()
+    def __init__(self, limite=30, palavras=4, iguais_ate=1, curta=0):
+        self.limite, self.palavras, self.iguais_ate, self.curta = limite, palavras, iguais_ate, curta
+        self.iguais, self.comecos = Counter(), Counter()
 
     def _contam(self, respostas):
         for r in respostas:
             palavras = _n(r).split()
             if not (r.strip().endswith("?") and len(palavras) <= 6):
-                yield " ".join(palavras), " ".join(palavras[:self.palavras])
+                comeco = None if len(palavras) <= self.curta else " ".join(palavras[:self.palavras])
+                yield " ".join(palavras), comeco
 
     def aceita(self, respostas):
-        return all(inteira not in self.iguais and self.comecos[comeco] < self.limite
+        return all(self.iguais[inteira] < (self.limite if comeco is None else self.iguais_ate)
+                   and (comeco is None or self.comecos[comeco] < self.limite)
                    for inteira, comeco in self._contam(respostas))
 
     def usar(self, respostas):
         for inteira, comeco in self._contam(respostas):
-            self.iguais.add(inteira)
-            self.comecos[comeco] += 1
+            self.iguais[inteira] += 1
+            if comeco is not None:
+                self.comecos[comeco] += 1
+
+
+def filtros(quantas):
+    """Os limites de respostas e de primeiras perguntas para uma geração desse tamanho."""
+    iguais = max(1, quantas // 600)
+    return (Repeticao(limite=max(30, quantas // 20), iguais_ate=iguais, curta=8),
+            Repeticao(limite=max(6, quantas // 15), palavras=2, iguais_ate=iguais))
 
 
 # ---------------------------------------------------------------- descrição das chamadas para o professor
@@ -487,8 +524,16 @@ def _exemplos(rnd):
 
 
 class _Conversa:
-    def __init__(self, cenario, professor, rnd):
+    # o que uma troca muda, para desfazer a que falhar
+    ESTADO = ("partes", "citaveis", "dialogo", "trocas", "ditos", "respostas", "mensagens", "anterior", "ultimos_dados",
+              "explicou", "dados_da_fala")
+
+    def __init__(self, cenario, professor, rnd, aceita=None, abre=None):
         self.c, self.professor, self.rnd = cenario, professor, rnd
+        # a geração diz se uma resposta, ou a primeira pergunta, já se repetiu demais
+        self.aceita = aceita or (lambda resposta: True)
+        self.abre = abre or (lambda pergunta: True)
+        self.dados_da_fala = None
         self.mes, self.ano = cenario["mes_atual"], int(cenario["hoje"][:4])
         self.estilo = rnd.choice(ESTILOS)
         self.partes = [[contrato5.prefixo(cenario["resumo"]["frase"]), False]]
@@ -498,6 +543,13 @@ class _Conversa:
         self.ultimos_dados = None
         self.explicou = False
         self.tabela = cenario["chamadas"]
+
+    def guardar(self):
+        return {k: type(v)(v) if isinstance(v, (list, set)) else v for k, v in ((k, getattr(self, k)) for k in self.ESTADO)}
+
+    def voltar(self, estado):
+        for k, v in estado.items():
+            setattr(self, k, v)
 
     def _pedir(self, pedido, valida):
         for _ in range(TENTATIVAS):
@@ -515,7 +567,8 @@ class _Conversa:
         pedido = Pedido("pessoa", SISTEMA_PESSOA, usuario, tipo, chamada, falta, self.mes)
         copiadas = {_n(e) for e in EXEMPLOS}
         mensagem = self._pedir(pedido, lambda t: 0 < len(t) <= 200 and "\n" not in t
-                               and _n(t) not in copiadas | self.mensagens and valida(t))
+                               and _n(t) not in copiadas | self.mensagens and valida(t)
+                               and (bool(self.trocas) or self.abre(t)))
         self.mensagens.add(_n(mensagem))
         self.partes.append([contrato5.turno_do_usuario(mensagem), False])
         numeros = _NUMERO.findall(mensagem)
@@ -559,10 +612,18 @@ class _Conversa:
         dita = " %s " % _n(resposta)
         return any(_n(n) and n != "Outros" and " %s " % _n(n) in dita for n in nomes)
 
+    @staticmethod
+    def _devolve(resposta, pergunta):
+        """Começa com uma pergunta e segue adiante, ou só repete o começo do que a pessoa disse."""
+        frases = re.split(r"(?<=[.!?])\s+", resposta.strip(), maxsplit=1)
+        return frases[0].endswith("?") and (len(frases) > 1 or " ".join(_n(frases[0]).split()[:4]) in _n(pergunta))
+
     def assistente(self, tipo, instrucao, chamada=None, falta=None, obrigatorio=None, valida=lambda r: True,
                    sem_dados=False, ficha=None):
         # com um resultado em mãos, o professor vê só ele e o fim da conversa: o resto do resumo contaminava a fala
         sem_dados = sem_dados or tipo in SEM_DADOS_DA_PESSOA
+        if chamada is not None and chamada["f"] == "simular":
+            instrucao += ' É uma simulação: use "iria" e "ficaria", nunca como se já tivesse acontecido.'
         if obrigatorio:
             contexto, falas = "DADOS:\n%s\n" % obrigatorio["frase"], FALAS_COM_DADOS
         elif sem_dados:  # sem nada da pessoa à vista, não há o que misturar na fala
@@ -593,23 +654,31 @@ class _Conversa:
                 return False
             if tipo != "leve" and tipo != "sem_dado" and _USO_DO_APP.search(t):
                 return False
+            if tipo != "geral" and _META.search(t) and not _META.search(conferido["frase"]):
+                return False
             # só a dúvida geral explica causas; nas outras o "porque" era inventado
             if tipo != "geral" and _MOTIVO.search(_NAO_MOSTRA_PORQUE.sub("", t)):
                 return False
             if chamada is not None and chamada["f"] == "simular" and _JA_ACONTECEU.search(t):
                 return False
-            if self._parecida(t) or not valida(t):
+            if tipo != "falta" and self._devolve(t, pergunta):
+                return False
+            if self._parecida(t) or not valida(t) or not self.aceita(t):
                 return False
             if ficha:
                 return self._juiz_aprova(pergunta, ficha, t, SISTEMA_JUIZ_GERAL, "PONTOS")
             return tipo not in CONFERIDAS or self._juiz_aprova(pergunta, conferido["frase"], t)
 
         resposta = " ".join(self._pedir(pedido, serve).split())
+        return self._falar(resposta, ficha or (conferido["frase"][:DADO_PARA_O_JUIZ] if tipo in CONFERIDAS else None))
+
+    def _falar(self, resposta, dados):
+        """Põe a fala da assistente na conversa; [dados] é o que a sustenta, mostrado na amostra."""
         self.respostas.append(_n(resposta))
         self.partes.append([contrato5.ABRE_RESPOSTA, False])
         self.partes.append([contrato5.turno_do_assistente(resposta)[len(contrato5.ABRE_RESPOSTA):], True])
         self._dizer("IA: " + resposta)
-        self.dados_da_fala = ficha or (conferido["frase"][:DADO_PARA_O_JUIZ] if tipo in CONFERIDAS else None)
+        self.dados_da_fala = dados
         return resposta
 
     def _parecida(self, resposta):
@@ -669,9 +738,17 @@ class _Conversa:
             self.consulta()
             return
         self.explicou = True
-        mensagem = self.pessoa("acompanhamento", "perguntar algo sobre a última resposta (por quê, se é muito, o que fazer).")
-        resposta = self.assistente("acompanhamento", "Responda sobre o que já foi dito, sem consultar de novo. Se os dados "
-                                                     "não mostram o motivo, diga isso.")
+        nomes = [_n(n) for lista in self.c["nomes"].values() for n in lista if _n(n)]
+
+        def so_comenta(m):
+            dita = " %s " % _n(m)
+            return not _PEDE_OUTRO.search(dita) and not any(" %s " % n in dita for n in nomes)
+
+        mensagem = self.pessoa("acompanhamento", "perguntar algo sobre a última resposta (por quê, se é muito, o que fazer), "
+                                                 "sem citar outro período, categoria ou assunto.", so_comenta)
+        resposta = self.assistente(
+            "acompanhamento", 'Responda sobre o que já foi dito, sem consultar de novo. Não explique causas e não use '
+                              '"porque": se perguntarem o motivo, diga que os dados não mostram isso.')
         self.registrar("acompanhamento", mensagem, None, resposta)
 
     def resumo(self):
@@ -745,11 +822,10 @@ class _Conversa:
             "gasto", "avisar que acabou de gastar, para anotar (uma afirmação, não uma pergunta): %s." % descricao(x, self.mes),
             lambda m: not m.endswith("?") and mensagem_serve(m, x, self.mes, ditos), chamada=x)
         self.consultar(x, x["resultado"])
-        resposta = self.assistente(
-            "gasto", "O cartão para confirmar já está na tela e nada foi salvo. Peça para conferir, em uma frase curta, "
-                     "sem comentar o gasto.", chamada=x,
-            valida=lambda r: len(r) <= 120 and _GASTO_PEDE.search(r) is not None and not _GASTO_NAO.search(r)
-            and not any(_n(c) in _n(r) for c in self.c["nomes"]["cartoes"]))
+        livres = [f for f in FRASES_DE_GASTO if self.aceita(f) and not self._parecida(f)]
+        if not livres:
+            raise _Desiste("gasto")
+        resposta = self._falar(self.rnd.choice(livres), None)
         self.registrar("gasto", mensagem, {"f": x["f"], "args": x["args"]}, resposta)
 
     def sem_dado(self):
@@ -759,8 +835,8 @@ class _Conversa:
             mensagem = self.pessoa("sem_dado", "saber " + descricao(x, self.mes) + ".",
                                    lambda m: mensagem_serve(m, x, self.mes), chamada=x)
             self.consultar(x, x["resultado"])
-            resposta = self.assistente("sem_dado", "Diga com clareza o que o resultado mostra e, se ajudar, o que a "
-                                                   "pessoa pode fazer.", chamada=x)
+            resposta = self.assistente("sem_dado", "Diga com clareza o que o resultado mostra.", chamada=x,
+                                       obrigatorio=x["resultado"])
             self.registrar("sem_dado", mensagem, {"f": x["f"], "args": x["args"]}, resposta)
             return
         assunto = self.rnd.choice(["quanto o investimento rendeu", "o limite do cartão", "o score de crédito",
@@ -771,14 +847,19 @@ class _Conversa:
         self.registrar("sem_dado", mensagem, None, resposta)
 
 
-def montar_conversa(cenario, tipos, professor, rnd):
-    """A conversa com essas trocas, ou None se o professor não deu conta de alguma ou a nota foi baixa."""
-    c = _Conversa(cenario, professor, rnd)
-    try:
-        for tipo in tipos:
-            getattr(c, tipo)()
-    except _Desiste:
-        return None
+def montar_conversa(cenario, tipos, professor, rnd, aceita=None, abre=None):
+    """A conversa com essas trocas, ou None se alguma não saiu mesmo refeita [TENTATIVAS_POR_TROCA] vezes."""
+    c = _Conversa(cenario, professor, rnd, aceita, abre)
+    for tipo in tipos:
+        for _ in range(TENTATIVAS_POR_TROCA):
+            antes = c.guardar()
+            try:
+                getattr(c, tipo)()
+                break
+            except _Desiste:
+                c.voltar(antes)
+        else:
+            return None
     return {"cenario": cenario["id"], "perfil": cenario["perfil"], "hoje": cenario["hoje"], "trocas": c.trocas,
             "partes": c.partes}
 
@@ -816,7 +897,7 @@ def gerar(cenarios_path, saida, quantas, professor=professor_real, workers=4, lo
     saida = Path(saida)
     saida.parent.mkdir(parents=True, exist_ok=True)
     prontas = _ler(saida)
-    filtro, perguntas = Repeticao(), Repeticao(limite=max(6, quantas // 15), palavras=2)
+    filtro, perguntas = filtros(quantas)
     for c in prontas:
         filtro.usar([t["resposta"] for t in c["trocas"]])
         perguntas.usar([t["pergunta"] for t in c["trocas"][:1]])
@@ -825,34 +906,42 @@ def gerar(cenarios_path, saida, quantas, professor=professor_real, workers=4, lo
     def tentar(i):
         rnd = random.Random(40_000 + i)
         try:
-            return i, montar_conversa(rnd.choice(cenarios), sortear_tipos(rnd), professor, rnd), None
+            return i, montar_conversa(rnd.choice(cenarios), sortear_tipos(rnd), professor, rnd,
+                                      aceita=lambda r: filtro.aceita([r]), abre=lambda p: perguntas.aceita([p])), None
         except RuntimeError as erro:  # uma conversa que o professor recusa não derruba a geração
             return i, None, erro
 
-    sem_aprovar = 0
+    sem_aprovar = erros = feitas = 0
     with open(saida, "a", encoding="utf-8") as f, ThreadPoolExecutor(workers) as pool:
+        andando = set()
         while total < quantas:
-            antes = total
-            lote = list(pool.map(tentar, range(proximo, proximo + workers * 4)))
-            if all(erro for _, _, erro in lote):  # professor fora do ar
-                raise lote[0][2]
-            for i, conversa, _ in lote:
-                if total >= quantas or conversa is None:
-                    continue
-                respostas = [t["resposta"] for t in conversa["trocas"]]
-                abertura = [t["pergunta"] for t in conversa["trocas"][:1]]
-                if not filtro.aceita(respostas) or not perguntas.aceita(abertura):
-                    continue
-                filtro.usar(respostas)
-                perguntas.usar(abertura)
-                f.write(json.dumps({"id": i, **conversa}, ensure_ascii=False) + "\n")
-                total += 1
-            f.flush()
-            sem_aprovar = 0 if total > antes else sem_aprovar + workers * 4
+            # cada vaga que abre já recebe a próxima: esperar um lote inteiro deixava a placa parada
+            while len(andando) < workers:
+                andando.add(pool.submit(tentar, proximo))
+                proximo += 1
+            terminadas, andando = wait(andando, return_when=FIRST_COMPLETED)
+            for futuro in terminadas:
+                i, conversa, erro = futuro.result()
+                feitas += 1
+                erros = erros + 1 if erro else 0
+                if erros >= workers * 4:  # professor fora do ar
+                    raise erro
+                sem_aprovar += 1
+                if total < quantas and conversa is not None:
+                    respostas = [t["resposta"] for t in conversa["trocas"]]
+                    abertura = [t["pergunta"] for t in conversa["trocas"][:1]]
+                    if filtro.aceita(respostas) and perguntas.aceita(abertura):
+                        filtro.usar(respostas)
+                        perguntas.usar(abertura)
+                        f.write(json.dumps({"id": i, **conversa}, ensure_ascii=False) + "\n")
+                        f.flush()
+                        total += 1
+                        sem_aprovar = 0
+                if feitas % (workers * 4) == 0:
+                    log("[conversas] tentativas %d  prontas %d" % (feitas, total))
             if sem_aprovar >= SEM_APROVAR_ANTES_DE_PARAR:
                 raise RuntimeError("nenhuma conversa aprovada em %d tentativas seguidas" % sem_aprovar)
-            proximo += workers * 4
-            log("[conversas] tentativas %d  prontas %d" % (proximo, total))
+    log("[conversas] tentativas %d  prontas %d" % (feitas, total))
     return total
 
 
