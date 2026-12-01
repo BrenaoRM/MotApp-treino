@@ -4,9 +4,13 @@ Os textos e a gramática aqui gerados devem bater byte a byte com os golden em
 app/src/test/resources/ia/llm. Mantenha tudo com concatenação simples.
 """
 import json
+import sys
 from pathlib import Path
 
-CONTRATO = Path(__file__).resolve().parents[2] / "app/src/main/assets/ia/llm/contrato.json"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from caminhos import APP  # noqa: E402
+
+CONTRATO = APP / "app/src/main/assets/ia/llm/contrato.json"
 NOMES_DOS_MESES = [
     "janeiro", "fevereiro", "março", "abril", "maio", "junho",
     "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",

@@ -3,10 +3,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from caminhos import APP
 from texto import normalizar_para_modelo
 
 RAIZ = Path(__file__).resolve().parent
-ASSETS = RAIZ.parent / "app" / "src" / "main" / "assets" / "ia"
+ASSETS = APP / "app" / "src" / "main" / "assets" / "ia"
 
 
 def test_normalizacao():

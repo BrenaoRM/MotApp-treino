@@ -4,8 +4,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from caminhos import APP
+
 RAIZ = Path(__file__).resolve().parent
-CONFIG = RAIZ.parent / "app" / "src" / "main" / "assets" / "ia" / "modelo_ia.json"
+CONFIG = APP / "app" / "src" / "main" / "assets" / "ia" / "modelo_ia.json"
 
 
 def test_usuarios():

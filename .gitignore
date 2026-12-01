@@ -1,0 +1,13 @@
+# Pesos, binários, dados gerados e ambientes não vão para o git
+ia/.cache/
+ia/llm/modelos/
+ia/llm/bin/
+ia/llm/dados/gerados*/
+ia/llm/.venv/
+ia/llm/unsloth_compiled_cache/
+ia/llm/catalogo/
+__pycache__/
+.pytest_cache/
+*.pem
+*.jks
+*.keystore

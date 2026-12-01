@@ -12,10 +12,13 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from caminhos import APP  # noqa: E402
+
 RAIZ = Path(__file__).resolve().parent
 BIN = RAIZ / "bin"
 MODELOS = RAIZ / "modelos"
-TAG = (RAIZ / "VERSAO_LLAMA_CPP").read_text().strip()
+TAG = (APP / "app/src/main/cpp/VERSAO_LLAMA_CPP").read_text().strip()
 CUDA = "12.4"
 GH = "https://github.com/ggml-org/llama.cpp"
 EXES = ["llama-server.exe", "llama-quantize.exe", "llama-gguf-split.exe"]

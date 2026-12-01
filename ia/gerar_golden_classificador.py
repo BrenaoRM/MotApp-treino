@@ -10,9 +10,10 @@ import numpy as np
 
 from avaliar_categorias import chave_do_estabelecimento, modelo_app
 from exportar_modelo import RAIZ
+from caminhos import APP  # noqa: E402
 from usuarios_sinteticos import GENERICAS
 
-SAIDA = RAIZ.parent / "app" / "src" / "test" / "resources" / "ia" / "golden_classificador.json"
+SAIDA = APP / "app" / "src" / "test" / "resources" / "ia" / "golden_classificador.json"
 D = 8
 
 CLASSIFICADOR = {"epocas": 300, "taxa": 0.5, "lambdaL2": 1e-4, "pesoPrototipo": 1.0, "alfaK": 10.0,

@@ -9,8 +9,9 @@ import sys
 
 from exportar_modelo import ASSETS, RAIZ, _ler_json, carregar_onnx, descricoes_finia, viterbi_de_json
 from texto import normalizar_para_modelo
+from caminhos import APP  # noqa: E402
 
-DESTINO = RAIZ.parent / "app" / "src" / "test" / "resources" / "ia"
+DESTINO = APP / "app" / "src" / "test" / "resources" / "ia"
 
 DIFICEIS = [
     "", "   ", "123", "0001 2345", "😀", "😀 iFood", "ÇÃO", "AÇÃO", "iFood *Pedido", "IFOOD*PEDIDO 123",

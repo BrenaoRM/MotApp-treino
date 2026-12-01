@@ -18,12 +18,13 @@ import numpy as np
 from sklearn.metrics import average_precision_score, precision_recall_fscore_support
 
 from exportar_modelo import ASSETS, RAIZ, gastos_finia  # antes dos módulos do FinIA: põe `finai/` no path
+from caminhos import APP  # noqa: E402
 
 import anomaly  # noqa: E402
 from data_gen import CATEGORIAS  # noqa: E402
 from text_utils import merchant_key  # noqa: E402
 
-BUILD = RAIZ.parent / "app" / "build" / "ia"
+BUILD = APP / "app" / "build" / "ia"
 RESULTADOS = RAIZ / "resultados"
 CFG = json.loads((ASSETS / "modelo_ia.json").read_text(encoding="utf-8"))["atipicos"]
 LIMIAR_BASE = 3.5  # zscore_baseline do FinIA
@@ -56,7 +57,7 @@ def preparar():
 
 
 def pontuar_no_kotlin():
-    raiz = RAIZ.parent
+    raiz = APP
     subprocess.run([str(raiz / "gradlew.bat"), "testDebugUnitTest", "--tests",
                     "*DetectorDeAtipicosTest.exportaPontuacoesParaAvaliacao", "--rerun", "-q", "-Dia.exportar=true"],
                    cwd=raiz, check=True, shell=False)

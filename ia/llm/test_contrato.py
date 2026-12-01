@@ -1,6 +1,7 @@
 import json
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -8,9 +9,11 @@ import pytest
 import requests
 
 import contrato
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from caminhos import APP  # noqa: E402
 
 RAIZ = Path(__file__).resolve().parents[2]
-GOLDEN = RAIZ / "app/src/test/resources/ia/llm"
+GOLDEN = APP / "app/src/test/resources/ia/llm"
 SERVER = RAIZ / "ia/llm/bin/llama-server.exe"
 GGUF = RAIZ / "ia/llm/modelos/gguf/base-0.6B-q4km.gguf"
 

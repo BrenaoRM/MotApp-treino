@@ -1,5 +1,6 @@
 import base64
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -7,8 +8,10 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
 import publicar_catalogo as pc
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from caminhos import APP  # noqa: E402
 
-GOLDEN = Path(__file__).resolve().parents[2] / "app/src/test/resources/ia/llm/catalogo"
+GOLDEN = APP / "app/src/test/resources/ia/llm/catalogo"
 
 
 def test_monta_assina_e_nao_envia_sem_publicar(tmp_path, monkeypatch):

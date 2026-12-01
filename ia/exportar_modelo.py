@@ -22,6 +22,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 sys.path.insert(0, str(RAIZ / "finai"))  # os módulos do FinIA importam uns aos outros sem pacote
 
 from texto import normalizar_para_modelo  # noqa: E402
+from caminhos import APP  # noqa: E402
 
 CANDIDATOS = {
     "e5": ("intfloat/multilingual-e5-small", "query: "),
@@ -29,7 +30,7 @@ CANDIDATOS = {
 }
 MAX_TOKENS = 64
 ESPACO = "▁"  # ▁
-ASSETS = RAIZ.parent / "app" / "src" / "main" / "assets" / "ia"
+ASSETS = APP / "app" / "src" / "main" / "assets" / "ia"
 SAIDA = CACHE / "saida"
 ESCOLHIDO = "minilm"
 
