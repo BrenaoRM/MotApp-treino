@@ -36,6 +36,11 @@ struct Motor {
     std::atomic<int64_t> geracao{0};
     Prefixo prefixos[2];  // plano e resposta, um não expulsa o outro
     uint64_t usos = 0;
+    // O texto que está na seq 0 depois de uma geração de conversa que terminou bem (vazio = não dá para continuar) e
+    // quantos tokens ele ocupa. Compara-se o texto, não os tokens: o que o modelo escreve nem sempre é cortado do
+    // mesmo jeito quando tokenizado de novo (sobretudo dentro da gramática).
+    std::string vivo;
+    int32_t tokensVivos = 0;
 };
 
 bool cancelado(const Motor *m) { return m->cancelar_tudo.load() || m->cancelar_id.load() == m->geracao.load(); }
@@ -187,24 +192,33 @@ Java_com_example_financacelular_ia_llm_MotorLlm_nativeCancelar(JNIEnv *, jclass,
  * Os primeiros `tamanhoPrefixo` bytes do prompt são um prefixo fixo (0 = nenhum): o estado logo depois dele fica guardado
  * e a próxima geração com o mesmo prefixo só processa o resto. Se `pedaco` lançar exceção, solta tudo e volta na hora
  * (a exceção sobe). Erro se prompt + maxTokens não couber no contexto.
+ *
+ * Com `conversa`, a seq 0 continua entre gerações: se o prompt começa exatamente pelo texto que já está nela (o que
+ * foi processado mais o que o modelo gerou), só o pedaço novo é processado. Senão volta ao estado do prefixo, como acima.
+ * A amostragem é a da conversa e a gramática fica desligada até o modelo abrir uma chamada de função (<tool_call>).
  */
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_example_financacelular_ia_llm_MotorLlm_nativeGerar(
         JNIEnv *env, jclass, jlong handle, jlong geracao, jbyteArray promptUtf8, jint tamanhoPrefixo, jbyteArray gramaticaUtf8,
-        jint maxTokens, jobject receptor, jlongArray estatisticas) {
+        jint maxTokens, jobject receptor, jlongArray estatisticas, jboolean conversa) {
     auto *m = reinterpret_cast<Motor *>(handle);
     m->geracao = geracao;
     llama_memory_t memoria = llama_get_memory(m->ctx);
-    llama_memory_clear(memoria, true);
+    std::string vivo;
+    vivo.swap(m->vivo);  // só volta a valer se esta geração terminar bem
 
     const std::string prompt = texto_de(env, promptUtf8);
     const size_t corte = std::min(static_cast<size_t>(std::max(tamanhoPrefixo, 0)), prompt.size());
     const std::string prefixo = prompt.substr(0, corte);
 
+    // A conversa continua de onde parou quando o prompt só acrescenta ao que já está na seq 0
+    const bool continua = conversa && !vivo.empty() && prompt.size() > vivo.size() && prompt.compare(0, vivo.size(), vivo) == 0;
+    if (!continua) llama_memory_clear(memoria, true);
+
     // prefixo já guardado: restaura o estado e processa só o resto
     Prefixo *guardado = nullptr;
     int32_t doCache = 0;
-    if (!prefixo.empty()) {
+    if (!continua && !prefixo.empty()) {
         for (auto &p : m->prefixos) {
             if (p.texto == prefixo) guardado = &p;
         }
@@ -221,8 +235,11 @@ Java_com_example_financacelular_ia_llm_MotorLlm_nativeGerar(
     // Prefixo e resto tokenizados separados (o resto sem tokens especiais de início), também quando o prefixo é novo:
     // assim a geração que guarda o prefixo e a que o reaproveita veem os mesmos tokens.
     std::vector<llama_token> tokensPrefixo;
-    if (!prefixo.empty() && doCache == 0) tokensPrefixo = tokenizar(m->vocab, prefixo, true);
-    const std::vector<llama_token> tokens = tokenizar(m->vocab, prompt.substr(corte), prefixo.empty());
+    if (continua) doCache = m->tokensVivos;
+    else if (!prefixo.empty() && doCache == 0) tokensPrefixo = tokenizar(m->vocab, prefixo, true);
+    const std::vector<llama_token> tokens = continua
+        ? tokenizar(m->vocab, prompt.substr(vivo.size()), false)
+        : tokenizar(m->vocab, prompt.substr(corte), prefixo.empty());
 
     const int32_t nCtx = static_cast<int32_t>(llama_n_ctx(m->ctx));
     const auto nPrefixo = static_cast<int32_t>(tokensPrefixo.size()) + doCache;
@@ -240,14 +257,32 @@ Java_com_example_financacelular_ia_llm_MotorLlm_nativeGerar(
     if (pedaco == nullptr) return nullptr;  // NoSuchMethodError pendente sobe para o Kotlin
 
     llama_sampler *amostrador = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler *sg = nullptr;
     if (gramaticaUtf8 != nullptr) {
         const std::string g = texto_de(env, gramaticaUtf8);
-        llama_sampler *sg = llama_sampler_init_grammar(m->vocab, g.c_str(), "root");
+        if (conversa) {
+            // a gramática só passa a valer quando o modelo escreve o token que abre a chamada
+            const std::vector<llama_token> abre = tokenizar(m->vocab, "<tool_call>", true);
+            if (abre.size() == 1) {
+                sg = llama_sampler_init_grammar_lazy_patterns(m->vocab, g.c_str(), "root", nullptr, 0, abre.data(), 1);
+            }
+        } else {
+            sg = llama_sampler_init_grammar(m->vocab, g.c_str(), "root");
+        }
         if (sg == nullptr) {
             __android_log_print(ANDROID_LOG_ERROR, TAG, "gramática inválida");
             llama_sampler_free(amostrador);
             return nullptr;
         }
+    }
+    if (conversa) {
+        // penalidade leve contra repetição; a gramática vem antes do corte por probabilidade, para sobrar o que ela aceita
+        llama_sampler_chain_add(amostrador, llama_sampler_init_penalties(llama_vocab_n_tokens(m->vocab), 64, 1.05f, 0.0f, 0.0f));
+        if (sg != nullptr) llama_sampler_chain_add(amostrador, sg);
+        llama_sampler_chain_add(amostrador, llama_sampler_init_min_p(0.05f, 1));
+        llama_sampler_chain_add(amostrador, llama_sampler_init_temp(0.7f));
+        llama_sampler_chain_add(amostrador, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    } else if (sg != nullptr) {
         llama_sampler_chain_add(amostrador, sg);
         llama_sampler_chain_add(amostrador, llama_sampler_init_greedy());
     } else {
@@ -282,6 +317,7 @@ Java_com_example_financacelular_ia_llm_MotorLlm_nativeGerar(
     }
     if (!erro) erro = processar(m->ctx, lote, tokens, nPrefixo, true);
     est[1] = micros_desde(t);
+    size_t decodificado = 0;  // bytes de `texto` cujos tokens já entraram na seq 0
 
     t = std::chrono::steady_clock::now();
     llama_pos pos = nPrefixo + n;
@@ -313,6 +349,7 @@ Java_com_example_financacelular_ia_llm_MotorLlm_nativeGerar(
         llama_batch_ext_set_pos(lote, idx, &pos);
         llama_batch_ext_set_output_logits(lote, idx, true);
         erro = llama_process(m->ctx, LLAMA_PROCESS_TYPE_DECODE, lote) != 0;
+        if (!erro) decodificado = texto.size();
         pos++;
     }
     est[3] = micros_desde(t);
@@ -326,6 +363,12 @@ Java_com_example_financacelular_ia_llm_MotorLlm_nativeGerar(
     if (erro && !cancelado(m)) {
         __android_log_print(ANDROID_LOG_ERROR, TAG, "llama_process falhou");
         return nullptr;
+    }
+    // cancelada ou com erro, a seq 0 pode ter parado no meio de um lote: a próxima volta ao estado do prefixo
+    // (o último token pode não ter entrado: o texto dele vem no começo do pedaço novo da próxima vez)
+    if (conversa && !erro && !cancelado(m) && prefixo_utf8_completo(texto.substr(0, decodificado)) == decodificado) {
+        m->vivo = prompt + texto.substr(0, decodificado);
+        m->tokensVivos = static_cast<int32_t>(pos);
     }
     // final cortado no meio de um caractere fica de fora, como no receptor
     return bytes(env, texto.substr(0, entregue));

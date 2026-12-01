@@ -1,5 +1,7 @@
 package com.example.financacelular.ia
 
+import com.example.financacelular.ia.llm.Fato
+
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.Locale
@@ -18,7 +20,14 @@ enum class Intencao {
 data class Pergunta(val intencao: Intencao, val confianca: Float, val mes: YearMonth, val categoriaId: Long?)
 
 /** Linha da conversa do Assistente. A conversa fica só em memória: o texto das perguntas nunca é gravado. */
-data class Mensagem(val deUsuario: Boolean, val texto: String, val gasto: GastoPedido? = null, val registrado: Boolean = false)
+data class Mensagem(
+    val deUsuario: Boolean,
+    val texto: String,
+    val gasto: GastoPedido? = null,
+    val registrado: Boolean = false,
+    /** Resultados de onde saíram os números da resposta ("De onde veio"). */
+    val fontes: List<Fato> = emptyList(),
+)
 
 /** Entende a pergunta (intenção + mês + categoria) a partir do embedding dela. Puro e sem Android. */
 object Perguntas {

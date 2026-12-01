@@ -14,6 +14,14 @@ interface MotorDeTexto {
      * `prefixo`: início fixo do prompt cujo processamento fica guardado entre gerações ("" = sem cache).
      */
     suspend fun gerar(prompt: String, gramatica: String?, maxTokens: Int, prefixo: String = "", aoPedaco: (String) -> Unit): String
+
+    /**
+     * Como [gerar], dentro de uma conversa: o que já foi processado continua valendo quando o prompt só acrescenta ao
+     * anterior, a amostragem é a de conversa e a [gramatica] só vale depois que o modelo abre uma chamada de função.
+     */
+    suspend fun continuar(prompt: String, gramatica: String?, maxTokens: Int, prefixo: String, aoPedaco: (String) -> Unit): String =
+        gerar(prompt, gramatica, maxTokens, prefixo, aoPedaco)
+
     fun liberar()
 }
 
@@ -27,7 +35,7 @@ data class EstatisticasGeracao(
 )
 
 /**
- * llama.cpp via JNI (libmotor_llm.so), decodificação gulosa, KV cache em q8_0. Guarda o estado depois dos dois últimos
+ * llama.cpp via JNI (libmotor_llm.so), KV cache em q8_0. [gerar] com gramática é guloso; [continuar] é o da conversa. Guarda o estado depois dos dois últimos
  * prefixos usados (plano e resposta), então só o resto do prompt é processado. As gerações rodam uma de cada vez numa
  * thread própria; [liberar] entra na mesma fila, então nunca solta o modelo no meio de uma geração.
  *
@@ -48,7 +56,15 @@ class MotorLlm private constructor(handle: Long) : MotorDeTexto {
     var ultimaGeracao: EstatisticasGeracao? = null
         private set
 
-    override suspend fun gerar(prompt: String, gramatica: String?, maxTokens: Int, prefixo: String, aoPedaco: (String) -> Unit): String {
+    override suspend fun gerar(prompt: String, gramatica: String?, maxTokens: Int, prefixo: String, aoPedaco: (String) -> Unit) =
+        executar(prompt, gramatica, maxTokens, prefixo, conversa = false, aoPedaco)
+
+    override suspend fun continuar(prompt: String, gramatica: String?, maxTokens: Int, prefixo: String, aoPedaco: (String) -> Unit) =
+        executar(prompt, gramatica, maxTokens, prefixo, conversa = true, aoPedaco)
+
+    private suspend fun executar(
+        prompt: String, gramatica: String?, maxTokens: Int, prefixo: String, conversa: Boolean, aoPedaco: (String) -> Unit,
+    ): String {
         // resto nunca vazio: a geração precisa dos logits do último token processado
         require(prefixo.isEmpty() || (prompt.length > prefixo.length && prompt.startsWith(prefixo))) { "prefixo não é início do prompt" }
         val tamanhoPrefixo = prefixo.toByteArray().size
@@ -65,7 +81,10 @@ class MotorLlm private constructor(handle: Long) : MotorDeTexto {
                     if (!cont.isActive) return@Runnable
                     val est = LongArray(6)
                     val resultado = runCatching {
-                        nativeGerar(h, id, prompt.toByteArray(), tamanhoPrefixo, gramatica?.toByteArray(), maxTokens, Receptor(aoPedaco), est)
+                        nativeGerar(
+                            h, id, prompt.toByteArray(), tamanhoPrefixo, gramatica?.toByteArray(), maxTokens, Receptor(aoPedaco),
+                            est, conversa,
+                        )
                     }
                     ultimaGeracao = EstatisticasGeracao(est[0], est[1], est[2], est[3], est[5])
                     resultado.fold(
@@ -153,6 +172,7 @@ class MotorLlm private constructor(handle: Long) : MotorDeTexto {
             maxTokens: Int,
             receptor: Any,
             estatisticas: LongArray,
+            conversa: Boolean,
         ): ByteArray?
 
         @JvmStatic private external fun nativeLiberar(handle: Long)
