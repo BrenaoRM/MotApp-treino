@@ -237,7 +237,7 @@ object CenariosDeConversa {
         // o mês aberto é o de hoje; às vezes a pessoa está olhando o anterior
         val aberto = if (rnd.nextInt(12) == 0 && meses > 1) atual.minusMonths(1) else atual
         val analise = AnaliseDoAssistente.analisar(
-            transacoes, categorias, recorrentes, orcamentos, emptySet(), aberto, GoldenIa.config(), emptyMap(), hoje,
+            transacoes, categorias, recorrentes, orcamentos, emptySet(), aberto, hoje,
         )
         return DadosDaConversa(
             transacoes, categorias, recorrentes, orcamentos,
