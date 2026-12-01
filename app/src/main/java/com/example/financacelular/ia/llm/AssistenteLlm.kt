@@ -47,6 +47,7 @@ data class DadosDaConversa(
     val metas: List<Meta> = emptyList(),
     val investimentos: List<InvestimentoEntity> = emptyList(),
     val afazeres: List<AfazerEntity> = emptyList(),
+    val nome: String = "",
 )
 
 /** Uma pergunta e o que foi mostrado como resposta. [planoJson] nulo = o modelo não planejou esta troca. */

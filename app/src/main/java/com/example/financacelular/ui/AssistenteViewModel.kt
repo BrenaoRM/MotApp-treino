@@ -145,10 +145,7 @@ class AssistenteViewModel(application: Application) : AndroidViewModel(applicati
         dados = ::dadosDaConversa,
         sistemaAtual = ::responder,
         textoNaoEntendi = TEXTO_NAO_ENTENDI,
-        nome = {
-            getApplication<Application>().getSharedPreferences("financacelular_prefs", Context.MODE_PRIVATE)
-                .getString("nome_utilizador", "").orEmpty()
-        },
+        nome = ::nomeDaPessoa,
     )
     val conversa: StateFlow<List<Mensagem>> = conversaDoAssistente.conversa
     val pensando: StateFlow<Boolean> = conversaDoAssistente.pensando
@@ -260,9 +257,13 @@ class AssistenteViewModel(application: Application) : AndroidViewModel(applicati
         return DadosDaConversa(
             e.transacoes, e.categorias, e.recorrentes, e.orcamentos,
             pronto?.recomendacoes.orEmpty(), analise.atipicos, e.mes, LocalDate.now(), cartoes.value,
-            metas.value, investimentos.value, afazeres.value,
+            metas.value, investimentos.value, afazeres.value, nomeDaPessoa(),
         )
     }
+
+    private fun nomeDaPessoa(): String =
+        getApplication<Application>().getSharedPreferences("financacelular_prefs", Context.MODE_PRIVATE)
+            .getString("nome_utilizador", "").orEmpty()
 
     override fun onCleared() {
         getApplication<Application>().unregisterComponentCallbacks(aoFaltarMemoria)
