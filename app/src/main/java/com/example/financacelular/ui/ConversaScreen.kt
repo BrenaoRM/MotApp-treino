@@ -76,6 +76,7 @@ import com.example.financacelular.data.Categoria
 import com.example.financacelular.data.TipoTransacao
 import com.example.financacelular.data.Transacao
 import com.example.financacelular.ia.Mensagem
+import com.example.financacelular.ia.Perguntas
 import com.example.financacelular.ia.llm.EstadoModelo
 import com.example.financacelular.ia.llm.GerenciadorDeModelo
 import com.example.financacelular.ui.theme.RoxoHero
@@ -101,8 +102,8 @@ fun ConversaScreen(viewModel: AssistenteViewModel, aoVoltar: () -> Unit, aoVerLa
     val categorias by viewModel.categorias.collectAsStateWithLifecycle()
     val cartoes by viewModel.cartoes.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val iaSuportada = remember { iaAvancadaSuportada(context) }
     val estadoIa by GerenciadorDeModelo.estado.collectAsStateWithLifecycle()
+    val iaNoChat = rememberIaNoChat(estadoIa)
     LaunchedEffect(estadoIa) { if (estadoIa is EstadoModelo.Pronto) viewModel.prepararModelo() }
     val formato = ValoresVisiveis.formato(remember { NumberFormat.getCurrencyInstance(LocalePtBr) })
     var mostrarIa by rememberSaveable { mutableStateOf(false) }
@@ -157,7 +158,7 @@ fun ConversaScreen(viewModel: AssistenteViewModel, aoVoltar: () -> Unit, aoVerLa
                     )
                 }
             }
-            if (iaSuportada) PilulaIaAvancada(estadoIa) { mostrarIa = true }
+            if (iaNoChat?.suportada == true) PilulaIaAvancada(estadoIa) { mostrarIa = true }
         }
 
         if (conversa.isEmpty()) {
@@ -168,23 +169,36 @@ fun ConversaScreen(viewModel: AssistenteViewModel, aoVoltar: () -> Unit, aoVerLa
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = RoxoHero, modifier = Modifier.size(34.dp))
                     Spacer(Modifier.height(12.dp))
-                    Text(
-                        if (nome.isEmpty()) "Oi" else "Oi, $nome",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "Pergunte o que quiser.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
+                    // Enquanto não se sabe a situação da IA, só o ícone: o convite não pisca para quem já a tem
+                    if (iaNoChat?.convite?.semIa == true) {
+                        ConviteSemIa(iaNoChat, estadoIa) { mostrarIa = true }
+                    } else if (iaNoChat != null) {
+                        Text(
+                            if (nome.isEmpty()) "Oi" else "Oi, $nome",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            // Sem suporte à IA avançada, só os atalhos e as perguntas dos botões têm resposta
+                            if (iaNoChat.suportada) "Pergunte o que quiser." else "Anote um gasto ou escolha uma pergunta.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                sugestoes.forEach { s -> Pilula(s, Modifier.fillMaxWidth()) { viewModel.perguntar(s) } }
+            if (iaNoChat?.convite == ConviteDaIa.NOVA_VERSAO) {
+                AvisoDeNovaVersao { mostrarIa = true }
+                Spacer(Modifier.height(8.dp))
+            }
+            // Com a IA em uso, as sugestões dos dados; sem suporte, só o que o app responde sozinho; no convite, nenhuma
+            when {
+                iaNoChat == null || iaNoChat.convite?.semIa == true -> Unit
+                !iaNoChat.suportada -> PerguntasEmBotoes(Perguntas.SUGESTOES_INICIAIS, viewModel::perguntar)
+                else -> PerguntasEmBotoes(sugestoes, viewModel::perguntar)
             }
         } else {
             LazyColumn(
