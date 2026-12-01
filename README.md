@@ -17,6 +17,16 @@ Material de treino, avaliação e planos do [MotApp](https://github.com/BrenaoRM
 - A versão do llama.cpp agora fica no app, em `app/src/main/cpp/VERSAO_LLAMA_CPP` (a compilação do app a lê).
 - Os scripts do FinIA precisam de uma cópia do app que ainda tenha o MiniLM: `git -C ../MotApp worktree add ../MotApp-finia v1.29` e `MOTAPP_DIR=../MotApp-finia`. O `avaliar_atipicos.py` chama um teste Kotlin que existe só nessa versão.
 
+## Publicar o catálogo de modelos
+
+`publicar_catalogo.py` tira o número de sequência do arquivo local `ia/llm/catalogo/catalogo-c<N>.json` (fora do git), e o app ignora um catálogo com sequência menor que a já vista. Em 2026-12-01 foram copiados para cá o `c2` (sequência 2) e o `c4` (sequência 4), iguais aos publicados. Publicar sempre desta pasta; antes, conferir a sequência publicada:
+
+```
+gh release download modelo-ia-catalogo --repo BrenaoRM/MotApp -p catalogo-c4.json -O -
+```
+
+Os GGUF não estão aqui: passar `--gguf` com a pasta deles. Se alguém publicar de uma pasta antiga (`MotApp-publicar`, `MotApp-ia`), copiar o catálogo novo para cá. A chave privada continua em `%USERPROFILE%\.motapp\catalogo.pem`.
+
 ## O que ainda não veio para cá
 
 - Os scripts do contrato 5 (`contrato5.py`, `gerar_conversas.py` e testes) seguem na branch `ia-natural` do app, em uso. Trazer quando ela terminar.
