@@ -32,6 +32,8 @@ class ConversaDoAssistente(
     private val sistemaAtual: suspend (String) -> Pair<String, List<String>>,
     private val textoNaoEntendi: String,
     private val contexto: CoroutineContext = Dispatchers.Default,
+    /** Nome que a pessoa informou, para o cumprimento; vazio = sem nome. */
+    private val nome: () -> String = { "" },
 ) {
     private val _conversa = MutableStateFlow<List<Mensagem>>(emptyList())
     val conversa: StateFlow<List<Mensagem>> = _conversa
@@ -94,7 +96,7 @@ class ConversaDoAssistente(
         val atalho = runCatching {
             dados()?.let { d ->
                 pendente?.let { Atalhos.completar(it, pergunta, d.categorias, d.hoje) }
-                    ?: Atalhos.responder(pergunta, d.transacoes, d.categorias, d.mesAtual, d.hoje)
+                    ?: Atalhos.responder(pergunta, d.transacoes, d.categorias, d.mesAtual, d.hoje, nome(), (0..99).random())
             }
         }.getOrNull()
         // A recusa da regra não vale antes da IA avançada ler a pergunta: ela entende o que a lista de palavras não pega

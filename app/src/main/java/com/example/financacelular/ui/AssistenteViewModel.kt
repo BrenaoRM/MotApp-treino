@@ -3,6 +3,7 @@ package com.example.financacelular.ui
 import android.app.Application
 import android.os.Build
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.res.Configuration
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -144,6 +145,10 @@ class AssistenteViewModel(application: Application) : AndroidViewModel(applicati
         dados = ::dadosDaConversa,
         sistemaAtual = ::responder,
         textoNaoEntendi = TEXTO_NAO_ENTENDI,
+        nome = {
+            getApplication<Application>().getSharedPreferences("financacelular_prefs", Context.MODE_PRIVATE)
+                .getString("nome_utilizador", "").orEmpty()
+        },
     )
     val conversa: StateFlow<List<Mensagem>> = conversaDoAssistente.conversa
     val pensando: StateFlow<Boolean> = conversaDoAssistente.pensando
