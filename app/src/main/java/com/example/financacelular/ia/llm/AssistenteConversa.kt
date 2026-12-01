@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.security.MessageDigest
 
 /**
  * Uma troca já feita: a pergunta, o pedaço do prompt que ela ocupa (do turno da pessoa até a resposta, como o modelo
@@ -77,6 +79,10 @@ fun textoDaConsulta(chamada: ChamadaCinco): String {
  */
 class AssistenteConversa(
     private val motor: MotorDeTexto, private val contrato: ContratoCinco, private val tempoLimiteMs: Long,
+    /** Onde guardar o começo já processado; null = não guardar em arquivo. */
+    private val pasta: File? = null,
+    /** O que muda o estado processado (app, modelo, contexto): outro valor, outro arquivo. */
+    private val identidade: String = "",
 ) {
     private val ferramentas = FerramentasCinco(contrato)
 
@@ -93,10 +99,24 @@ class AssistenteConversa(
         return resumo to contrato.prefixo(resumo.frase)
     }
 
-    /** Processa o começo fixo da conversa antes da primeira pergunta. */
-    suspend fun preparar(dados: DadosDaConversa) {
-        val (_, prefixo) = comeco(dados)
-        motor.continuar(prefixo + ABRE_PESSOA, null, 1, prefixo) {}
+    /** Processa o começo da conversa antes da primeira pergunta. */
+    suspend fun preparar(dados: DadosDaConversa) = prepararComeco(comeco(dados).second)
+
+    /** Primeiro o trecho que nunca muda, depois o da pessoa: com dados novos, só o resumo é processado de novo. */
+    private suspend fun prepararComeco(prefixo: String) {
+        val fixo = contrato.comecoFixo()
+        motor.preparar(fixo, arquivo("fixo", fixo))
+        motor.preparar(prefixo, arquivo("resumo", prefixo))
+    }
+
+    /** O arquivo do estado de [texto]; os do mesmo [nivel] feitos de outro texto ou outro modelo saem. */
+    private fun arquivo(nivel: String, texto: String): File? {
+        val onde = pasta ?: return null
+        onde.mkdirs()
+        val resumo = MessageDigest.getInstance("SHA-256").digest("$identidade\n$texto".toByteArray())
+        val nome = "comeco-$nivel-" + resumo.take(8).joinToString("") { "%02x".format(it) } + ".bin"
+        onde.listFiles()?.filter { it.name.startsWith("comeco-$nivel-") && it.name != nome }?.forEach { it.delete() }
+        return File(onde, nome)
     }
 
     fun responder(pergunta: String, conversa: List<TrocaCinco>, dados: DadosDaConversa): Flow<EventoConversa> = flow {
@@ -234,6 +254,7 @@ class AssistenteConversa(
     private suspend fun gerar(
         pergunta: String, prefixo: String, anteriores: List<TrocaCinco>, dados: DadosDaConversa, canal: Channel<Interno>,
     ) {
+        prepararComeco(prefixo)
         val gramatica = contrato.gramatica(dados.mesAtual, ferramentas.nomes(dados))
         val turno = contrato.turnoDoUsuario(pergunta)
         val inicio = prefixo + anteriores.joinToString("") { it.texto }
@@ -309,7 +330,6 @@ class AssistenteConversa(
         /** Em caracteres (uns 3,3 por token), para um contexto de 4096 com folga para resultados e resposta. */
         const val MAX_ENTRADA = 10_000
         const val MAX_CONVERSA = 3_000
-        const val ABRE_PESSOA = "<|im_start|>user\n"
         const val FIM = "<|im_end|>\n"
         const val ABRE_CHAMADA = "<tool_call>"
         const val TERMINAM = ".!?…)"

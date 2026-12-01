@@ -4,9 +4,13 @@
 #include <jni.h>
 #include <sys/auxv.h>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -98,6 +102,52 @@ bool processar(llama_context *ctx, llama_batch_ext *lote, const std::vector<llam
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, lote) != 0) return true;
     }
     return false;
+}
+
+// Arquivo do estado de um começo: marca, tokens, bytes do texto, bytes do estado e o estado. O texto e o modelo estão
+// no nome do arquivo (quem chama escolhe); um arquivo que não confere é ignorado e escrito de novo.
+constexpr char MARCA[8] = {'M', 'O', 'T', 'C', 'O', 'M', '1', 0};
+constexpr uint64_t ESTADO_MAXIMO = 512ULL << 20;
+
+bool ler_estado(const std::string &caminho, size_t bytesDoTexto, Prefixo &p) {
+    FILE *f = std::fopen(caminho.c_str(), "rb");
+    if (f == nullptr) return false;
+    char marca[8];
+    int32_t tokens = 0;
+    uint64_t texto = 0, tamanho = 0;
+    bool ok = std::fread(marca, 1, 8, f) == 8 && std::memcmp(marca, MARCA, 8) == 0 &&
+              std::fread(&tokens, sizeof(tokens), 1, f) == 1 && std::fread(&texto, sizeof(texto), 1, f) == 1 &&
+              std::fread(&tamanho, sizeof(tamanho), 1, f) == 1 && tokens > 0 && texto == bytesDoTexto &&
+              tamanho > 0 && tamanho <= ESTADO_MAXIMO;
+    if (ok) {
+        p.estado.resize(tamanho);
+        ok = std::fread(p.estado.data(), 1, tamanho, f) == tamanho && std::fgetc(f) == EOF;
+        p.tokens = tokens;
+    }
+    std::fclose(f);
+    return ok;
+}
+
+/** Grava num arquivo ao lado e troca de nome no fim: uma gravação pela metade nunca fica com o nome certo. */
+void gravar_estado(const std::string &caminho, const Prefixo &p) {
+    const std::string parcial = caminho + ".tmp";
+    FILE *f = std::fopen(parcial.c_str(), "wb");
+    if (f == nullptr) return;
+    const uint64_t texto = p.texto.size(), tamanho = p.estado.size();
+    bool ok = std::fwrite(MARCA, 1, 8, f) == 8 && std::fwrite(&p.tokens, sizeof(p.tokens), 1, f) == 1 &&
+              std::fwrite(&texto, sizeof(texto), 1, f) == 1 && std::fwrite(&tamanho, sizeof(tamanho), 1, f) == 1 &&
+              std::fwrite(p.estado.data(), 1, tamanho, f) == tamanho;
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok || std::rename(parcial.c_str(), caminho.c_str()) != 0) std::remove(parcial.c_str());
+}
+
+/** O lugar vazio ou usado há mais tempo, sem contar `manter`. */
+Prefixo *lugar(Motor *m, const Prefixo *manter) {
+    Prefixo *p = nullptr;
+    for (auto &q : m->prefixos) {
+        if (&q != manter && (p == nullptr || q.uso < p->uso)) p = &q;
+    }
+    return p;
 }
 
 int64_t micros_desde(std::chrono::steady_clock::time_point t) {
@@ -372,6 +422,92 @@ Java_com_example_financacelular_ia_llm_MotorLlm_nativeGerar(
     }
     // final cortado no meio de um caractere fica de fora, como no receptor
     return bytes(env, texto.substr(0, entregue));
+}
+
+/**
+ * Deixa o estado de `prefixo` guardado para as próximas gerações: usa o que já está na memória, o do `arquivo`, ou
+ * processa, partindo do maior começo guardado que ele continua. Devolve 0 (memória), 1 (arquivo), 2 (processado) ou -1.
+ * `estatisticas` = [tokens processados, µs].
+ */
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_financacelular_ia_llm_MotorLlm_nativePreparar(
+        JNIEnv *env, jclass, jlong handle, jlong geracao, jbyteArray prefixoUtf8, jbyteArray arquivoUtf8,
+        jlongArray estatisticas) {
+    auto *m = reinterpret_cast<Motor *>(handle);
+    m->geracao = geracao;
+    const auto t = std::chrono::steady_clock::now();
+    const std::string prefixo = texto_de(env, prefixoUtf8);
+    const std::string arquivo = arquivoUtf8 == nullptr ? std::string() : texto_de(env, arquivoUtf8);
+    if (prefixo.empty()) return -1;
+    jlong est[2] = {0, 0};
+    const auto fim = [&](jint origem) {
+        est[1] = micros_desde(t);
+        env->SetLongArrayRegion(estatisticas, 0, 2, est);
+        return origem;
+    };
+    for (auto &p : m->prefixos) {
+        if (p.texto != prefixo) continue;
+        p.uso = ++m->usos;
+        if (!arquivo.empty() && access(arquivo.c_str(), F_OK) != 0) gravar_estado(arquivo, p);
+        return fim(0);  // a seq 0 não muda: uma conversa em andamento continua
+    }
+
+    llama_memory_t memoria = llama_get_memory(m->ctx);
+    llama_memory_clear(memoria, true);
+    m->vivo.clear();
+    // o maior começo guardado que este continua
+    Prefixo *base = nullptr;
+    for (auto &p : m->prefixos) {
+        if (!p.texto.empty() && p.texto.size() < prefixo.size() && prefixo.compare(0, p.texto.size(), p.texto) == 0 &&
+            (base == nullptr || p.texto.size() > base->texto.size())) {
+            base = &p;
+        }
+    }
+    if (!arquivo.empty()) {
+        Prefixo lido;
+        if (ler_estado(arquivo, prefixo.size(), lido)) {
+            if (llama_state_seq_set_data(m->ctx, lido.estado.data(), lido.estado.size(), 0) != 0) {
+                lido.texto = prefixo;
+                lido.uso = ++m->usos;
+                if (base != nullptr) base->uso = ++m->usos;
+                *lugar(m, base) = std::move(lido);
+                return fim(1);
+            }
+            __android_log_print(ANDROID_LOG_WARN, TAG, "estado gravado não restaurou: processa de novo");
+            llama_memory_clear(memoria, true);
+        }
+    }
+
+    int32_t pos = 0;
+    if (base != nullptr) {
+        if (llama_state_seq_set_data(m->ctx, base->estado.data(), base->estado.size(), 0) != 0) {
+            pos = base->tokens;
+            base->uso = ++m->usos;
+        } else {
+            llama_memory_clear(memoria, true);
+            base->texto.clear();
+            base = nullptr;
+        }
+    }
+    const std::vector<llama_token> tokens =
+        tokenizar(m->vocab, base == nullptr ? prefixo : prefixo.substr(base->texto.size()), base == nullptr);
+    const auto n = static_cast<int32_t>(tokens.size());
+    if (n <= 0 || static_cast<int64_t>(pos) + n >= static_cast<int64_t>(llama_n_ctx(m->ctx))) return fim(-1);
+    llama_batch_ext *lote = llama_batch_ext_init(m->ctx);
+    const bool erro = processar(m->ctx, lote, tokens, pos, false);
+    llama_batch_ext_free(lote);
+    if (erro || cancelado(m)) return fim(-1);
+    est[0] = n;
+
+    Prefixo *p = lugar(m, base);
+    p->estado.resize(llama_state_seq_get_size(m->ctx, 0));
+    p->estado.resize(llama_state_seq_get_data(m->ctx, p->estado.data(), p->estado.size(), 0));
+    p->texto = p->estado.empty() ? std::string() : prefixo;
+    p->tokens = pos + n;
+    p->uso = ++m->usos;
+    if (!arquivo.empty() && !p->texto.empty()) gravar_estado(arquivo, *p);
+    __android_log_print(ANDROID_LOG_INFO, TAG, "começo de %d tokens preparado (%d processados)", p->tokens, n);
+    return fim(2);
 }
 
 extern "C" JNIEXPORT void JNICALL

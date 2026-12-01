@@ -27,6 +27,13 @@ class ContratoCincoTest {
         assertEquals(GoldenIa.recurso("llm/prompt5.txt"), conversa)
     }
 
+    @Test fun oComecoFixoEOInicioDeQualquerPrefixo() {
+        val fixo = contrato.comecoFixo()
+        assertTrue(contrato.prefixo(resumo).startsWith(fixo))
+        assertTrue(contrato.prefixo("outro resumo").startsWith(fixo))
+        assertTrue(fixo.endsWith("\n\n") && "RESUMO" !in fixo && "<function=example_function_name>" in fixo)
+    }
+
     @Test fun gramaticaIgualAoGolden() =
         assertEquals(GoldenIa.recurso("llm/gramatica5.gbnf"), contrato.gramatica(mes, nomes))
 

@@ -48,13 +48,18 @@ class ContratoCinco(json: String) {
     /** Os valores de uma lista do contrato (`dia_semana`, `periodo`...), na ordem. */
     fun valores(nome: String): List<String> = valores.getValue(nome)
 
-    /** O turno de sistema: funções, como chamar, instruções e o resumo da pessoa. */
-    fun prefixo(resumo: String): String {
+    /** O que abre o turno de sistema antes das instruções: as funções e como chamar. */
+    private fun cabecalho(): String {
         val linhas = funcoes.joinToString("") { "\n" + linha(it) }
-        val conteudo = "$sistema\n\n$resumo".trim()
         return "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>" + linhas +
-            "\n</tools>\n\n" + comoChamar + "\n\n" + conteudo + FIM
+            "\n</tools>\n\n" + comoChamar + "\n\n"
     }
+
+    /** O começo igual para qualquer pessoa e qualquer dia: o motor guarda o processamento dele em arquivo. */
+    fun comecoFixo(): String = cabecalho() + sistema + "\n\n"
+
+    /** O turno de sistema: funções, como chamar, instruções e o resumo da pessoa. */
+    fun prefixo(resumo: String): String = cabecalho() + "$sistema\n\n$resumo".trim() + FIM
 
     /** A linha JSON de uma função, como o `json.dumps` do Python escreve. */
     private fun linha(f: Funcao): String {

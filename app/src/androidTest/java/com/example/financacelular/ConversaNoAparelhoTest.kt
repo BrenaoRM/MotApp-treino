@@ -22,6 +22,7 @@ import com.example.financacelular.ia.llm.MotorDeTexto
 import com.example.financacelular.ia.llm.MotorLlm
 import com.example.financacelular.ia.llm.TrocaCinco
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -49,6 +50,7 @@ class ConversaNoAparelhoTest {
         val linhas = ArrayList<String>()
         val doCache = ArrayList<Long>()
         val processados = ArrayList<Long>()
+        val preparos = ArrayList<String>()
 
         override suspend fun gerar(prompt: String, gramatica: String?, maxTokens: Int, prefixo: String, aoPedaco: (String) -> Unit) =
             error("a conversa usa continuar")
@@ -68,6 +70,13 @@ class ConversaNoAparelhoTest {
             return saida
         }
 
+        override suspend fun preparar(prefixo: String, arquivo: File?) {
+            motor.preparar(prefixo, arquivo)
+            motor.ultimoPreparo!!.let {
+                preparos += "%s: %d tok processados em %.1f s".format(it.origem, it.tokensProcessados, it.micros / 1e6)
+            }
+        }
+
         override fun liberar() = motor.liberar()
     }
 
@@ -84,11 +93,13 @@ class ConversaNoAparelhoTest {
         val medidor = Medidor(motor!!)
         try {
             val contrato = ContratoCinco.doAsset(context)
-            val assistente = AssistenteConversa(medidor, contrato, 180_000)
+            val pasta = File(context.cacheDir, "ia-comeco").apply { deleteRecursively() }
+            val assistente = AssistenteConversa(medidor, contrato, 180_000, pasta, "medicao")
             val dados = dados()
-            val inicio = System.nanoTime()
+            var inicio = System.nanoTime()
             assistente.preparar(dados)
-            Log.i(TAG, "$nome preparar %.1f s: %s".format(segundos(inicio), medidor.linhas.last()))
+            Log.i(TAG, "$nome preparar sem arquivo %.1f s: %s".format(segundos(inicio), medidor.preparos.joinToString(" | ")))
+            Log.i(TAG, "$nome arquivos: " + pasta.listFiles()!!.joinToString { "${it.name} ${it.length() / 1024} KB" })
             var conversa = emptyList<TrocaCinco>()
             PERGUNTAS.forEachIndexed { i, pergunta ->
                 val antes = medidor.linhas.size
@@ -126,12 +137,38 @@ class ConversaNoAparelhoTest {
                 Log.i(TAG, "$nome   mostrado: ${frases.joinToString(" | ")}")
             }
             Log.i(TAG, "$nome temperatura ${temperaturaBateria()} C")
+            medirReabertura(nome!!, medidor, contexto, adaptador, pasta, dados)
             // depois da primeira geração, o que já foi processado vem do cache
             assertTrue(medidor.doCache.drop(1).all { it > 0 })
             // toda chamada que o modelo abre sai inteira, pela gramática
             medidor.saidas.filter { "<tool_call>" in it }.forEach { assertTrue(it, contrato.lerChamadas(it).isNotEmpty()) }
         } finally {
             medidor.liberar()
+        }
+    }
+
+    /** Como abrir o chat de novo: modelo recarregado, mesmos dados (tudo do arquivo) e dados novos (só o resumo). */
+    private suspend fun medirReabertura(
+        nome: String, medidor: Medidor, contexto: Int, adaptador: String?, pasta: File, dados: DadosDaConversa,
+    ) {
+        medidor.liberar()
+        delay(3_000)  // o liberar solta o modelo na thread do motor
+        for ((caso, d) in listOf("mesmos dados" to dados, "dados novos" to dados.copy(nome = "Bia"))) {
+            val motor = MotorLlm.carregar(noAparelho("motapp-teste.gguf").absolutePath, adaptador, contexto = contexto)!!
+            val novo = Medidor(motor)
+            val assistente = AssistenteConversa(novo, ContratoCinco.doAsset(context), 180_000, pasta, "medicao")
+            val inicio = System.nanoTime()
+            assistente.preparar(d)
+            Log.i(TAG, "$nome reabrir com $caso %.1f s: %s".format(segundos(inicio), novo.preparos.joinToString(" | ")))
+            // o estado vindo do arquivo tem de gerar
+            val fim = System.nanoTime()
+            var frases = ""
+            assistente.responder("oi", emptyList(), d).collect { if (it is EventoConversa.Frase) frases += it.texto + " " }
+            Log.i(TAG, "$nome   resposta em %.1f s: %s | %s".format(segundos(fim), frases, novo.linhas.joinToString()))
+            assertTrue("sem resposta depois de reabrir com $caso", frases.isNotBlank())
+            assertTrue(novo.preparos.first().startsWith("ARQUIVO"))
+            novo.liberar()
+            delay(3_000)
         }
     }
 

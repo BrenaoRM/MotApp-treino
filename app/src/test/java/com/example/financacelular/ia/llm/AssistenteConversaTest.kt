@@ -12,6 +12,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 import java.time.YearMonth
+import java.io.File
+import kotlin.io.path.createTempDirectory
 
 class AssistenteConversaTest {
     private val contrato = ContratoCinco(GoldenIa.asset("llm/contrato5.json").readText(Charsets.UTF_8))
@@ -31,6 +33,11 @@ class AssistenteConversaTest {
     private class MotorFalso(vararg saidas: String) : MotorDeTexto {
         private val fila = ArrayDeque(saidas.toList())
         val geracoes = ArrayList<Geracao>()
+        val preparados = ArrayList<Pair<String, File?>>()
+
+        override suspend fun preparar(prefixo: String, arquivo: File?) {
+            preparados += prefixo to arquivo
+        }
 
         override suspend fun gerar(prompt: String, gramatica: String?, maxTokens: Int, prefixo: String, aoPedaco: (String) -> Unit): String {
             geracoes += Geracao(prompt, gramatica, prefixo)
@@ -201,11 +208,37 @@ class AssistenteConversaTest {
         assertEquals(0, perguntar(MotorFalso("Certo."), "e agora?", curtas).fim().descartadas)
     }
 
-    @Test fun prepararProcessaSoOComecoDaConversa() {
-        val motor = MotorFalso("a")
+    @Test fun prepararProcessaOComecoFixoEDepoisODaPessoa() {
+        val motor = MotorFalso()
         runBlocking { AssistenteConversa(motor, contrato, 10_000).preparar(dados) }
-        val g = motor.geracoes.single()
-        assertEquals(contrato.prefixo(ResumoParaIa.montar(dados).frase), g.prefixo)
-        assertEquals(g.prefixo + "<|im_start|>user\n", g.prompt)
+        val prefixo = contrato.prefixo(ResumoParaIa.montar(dados).frase)
+        assertEquals(listOf(contrato.comecoFixo() to null, prefixo to null), motor.preparados)
+        assertTrue(motor.geracoes.isEmpty())
+    }
+
+    @Test fun cadaPerguntaGaranteOComecoAntesDeGerar() {
+        val motor = MotorFalso("Oi.")
+        perguntar(motor, "oi")
+        assertEquals(listOf(contrato.comecoFixo(), motor.geracoes.single().prefixo), motor.preparados.map { it.first })
+    }
+
+    @Test fun osArquivosDoComecoTrocamComOModeloEComOsDadosESobraUmDeCada() {
+        val pasta = createTempDirectory("comeco").toFile()
+        fun arquivos(identidade: String, d: DadosDaConversa): List<File> {
+            val motor = MotorFalso()
+            runBlocking { AssistenteConversa(motor, contrato, 10_000, pasta, identidade).preparar(d) }
+            return motor.preparados.map { it.second!!.apply { writeText("estado") } }
+        }
+        val primeiro = arquivos("modelo A", dados)
+        assertTrue(primeiro.all { it.parentFile == pasta })
+        assertEquals(primeiro, arquivos("modelo A", dados))
+        // dados novos: só o arquivo do resumo muda, e o antigo sai
+        val outrosDados = arquivos("modelo A", dados.copy(nome = "Ana"))
+        assertEquals(primeiro[0], outrosDados[0])
+        assertTrue(primeiro[1] != outrosDados[1] && !primeiro[1].exists())
+        val outroModelo = arquivos("modelo B", dados)
+        assertTrue(outroModelo[0] != primeiro[0] && !primeiro[0].exists())
+        assertEquals(outroModelo.toSet(), pasta.listFiles()!!.toSet())
+        pasta.deleteRecursively()
     }
 }

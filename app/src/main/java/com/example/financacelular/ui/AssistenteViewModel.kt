@@ -26,6 +26,7 @@ import com.example.financacelular.ia.Mensagem
 import com.example.financacelular.ia.Pergunta
 import com.example.financacelular.ia.Perguntas
 import com.example.financacelular.ia.RespondedorDePerguntas
+import com.example.financacelular.BuildConfig
 import com.example.financacelular.ia.llm.ArquivosProntos
 import com.example.financacelular.ia.llm.AssistenteConversa
 import com.example.financacelular.ia.llm.ContratoCinco
@@ -51,6 +52,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.Locale
@@ -253,8 +255,16 @@ class AssistenteViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun conversaCom(motor: MotorLlm, modelo: ModeloDisponivel) =
-        AssistenteConversa(motor, contratoCinco, modelo.tempoLimiteMs)
+    private fun conversaCom(motor: MotorLlm, modelo: ModeloDisponivel): AssistenteConversa {
+        val app = getApplication<Application>()
+        // o estado guardado só vale para este app, estes arquivos de modelo e este contexto
+        val identidade = listOfNotNull(arquivosDoMotor?.modelo, arquivosDoMotor?.adaptador)
+            .joinToString("|") { File(it).let { f -> "$it:${f.length()}:${f.lastModified()}" } } +
+            "|${BuildConfig.VERSION_CODE}|$CONTEXTO_DA_CONVERSA"
+        return AssistenteConversa(
+            motor, contratoCinco, modelo.tempoLimiteMs, File(app.cacheDir, "ia-comeco"), identidade,
+        )
+    }
 
     /** A conversa do contrato 5; null = sem modelo dele pronto. */
     private suspend fun assistenteConversa(): AssistenteConversa? {
