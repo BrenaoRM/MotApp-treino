@@ -27,8 +27,15 @@ gh release download modelo-ia-catalogo --repo BrenaoRM/MotApp -p catalogo-c4.jso
 
 Os GGUF não estão aqui: passar `--gguf` com a pasta deles. Se alguém publicar de uma pasta antiga (`MotApp-publicar`, `MotApp-ia`), copiar o catálogo novo para cá. A chave privada continua em `%USERPROFILE%\.motapp\catalogo.pem`.
 
+## Contrato 5 (conversa natural)
+
+`contrato5.py`, `gerar_conversas.py` e os testes vieram do commit 1.0.278 da branch `ia-natural` (2026-12-01). Enquanto o contrato 5 não entrar na `master`, rodar com `MOTAPP_DIR=C:/Users/Breno/StudioProjects/MotApp-natural`, que tem o `contrato5.json` e os goldens.
+
+- Dados gerados em `ia/llm/dados/gerados` (fora do git; cópia de 2026-12-01, a original ficou na `MotApp-natural`).
+- O professor é um `llama-server` na porta 8081; binário, modelo e venv ficam em `StudioProjects/MotApp-ia/ia/`.
+- Cenários: o teste `CenariosDeConversa` do app com `-Dexportar.cenarios=<caminho absoluto em ia/llm/dados/gerados>`.
+
 ## O que ainda não veio para cá
 
-- Os scripts do contrato 5 (`contrato5.py`, `gerar_conversas.py` e testes) seguem na branch `ia-natural` do app, em uso. Trazer quando ela terminar.
-- Modelos, dados gerados, binários e venvs continuam em `StudioProjects/MotApp-ia/ia/` (fora do git). Estão em uso; mover depois para `StudioProjects/MotApp-modelos`.
+- Modelos, binários e venvs continuam em `StudioProjects/MotApp-ia/ia/` (fora do git). Estão em uso; mover depois para `StudioProjects/MotApp-modelos`.
 - O treino do classificador de extrato é do projeto do Gustavo (`transactionalclassifier_generator`) e não está aqui.
