@@ -151,7 +151,7 @@ object Planejamento {
         for (i in lista.sortedByDescending { it.valorInvestidoCentavos }.take(MAX_LINHAS_DO_CONTRATO_CINCO)) {
             val nome = i.nome.take(MAX_NOME)
             val valor = c.reais(nome, i.valorInvestidoCentavos)
-            linhas += "- $nome (${i.categoria.take(MAX_NOME)}) $valor, em ${c.dia(nome, i.data)}"
+            linhas += "- $nome (${i.categoria.take(MAX_NOME)}) $valor, aplicado em ${c.dia(nome, i.data)}"
         }
         linhas += "Por tipo: " + lista.groupBy { it.categoria.take(MAX_NOME) }
             .map { (tipo, l) -> tipo to l.sumOf { it.valorInvestidoCentavos } }

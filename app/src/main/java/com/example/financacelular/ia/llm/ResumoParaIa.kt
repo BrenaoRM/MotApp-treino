@@ -86,7 +86,8 @@ object ResumoParaIa {
             if (gastos == 0L && ganhos == 0L) return
             val emCurso = mes == YearMonth.from(dados.hoje)
             val saldo = ganhos - gastos
-            val sobra = (if (saldo >= 0) "sobra " else "faltam ") + c.reais(null, abs(saldo))
+            val sobra = if (saldo >= 0) "sobra " + c.reais(null, saldo)
+            else "gastou " + c.reais(null, abs(saldo)) + " a mais do que ganhou"
             var linha = c.mes(mes).replaceFirstChar { it.uppercase(Locale.ROOT) } + (if (emCurso) " até hoje" else "") +
                 ": gastos ${c.reais(null, gastos)}; ganhos ${c.reais(null, ganhos)}; $sobra."
             val fim = Analises.estimativaDoFim(dados)

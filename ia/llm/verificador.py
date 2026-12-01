@@ -62,7 +62,7 @@ def _comparacao_errada(frase):
     texto = _normalizar(frase)
     for m in _COMPARA.finditer(texto):
         antes = texto[:m.start()]
-        valores = [float(_canonico(v)) for v in _REAIS.findall(antes)]
+        valores = [_quanto(v) for v in _REAIS.findall(antes)]
         # "R$ 210 acima da média": o valor colado é a diferença, não o comparado
         if not valores or _TERMINA_EM_VALOR.search(antes):
             continue
@@ -70,10 +70,14 @@ def _comparacao_errada(frase):
             continue
         cadeia = _CADEIA.match(texto, m.end())
         for dito in [m.group(3)] + ([cadeia.group(1)] if cadeia else []):
-            outro = float(_canonico(dito))
+            outro = _quanto(dito)
             if not any(v > outro if m.group(1) else v < outro for v in valores):
                 return True
     return False
+
+
+def _quanto(valor):
+    return float(_canonico(valor).replace(",", "."))
 
 
 def _tempo_inventado(frase, fatos):

@@ -45,6 +45,11 @@ class ContratoCinco(json: String) {
 
     val versao: Int = raiz.getInt("contrato")
 
+    fun nomesDasFuncoes(): List<String> = funcoes.map { it.nome }
+
+    /** Os parâmetros de uma função na ordem em que a gramática os aceita. */
+    fun ordemDosParametros(funcao: String): List<String> = funcoes.first { it.nome == funcao }.parametros
+
     /** Os valores de uma lista do contrato (`dia_semana`, `periodo`...), na ordem. */
     fun valores(nome: String): List<String> = valores.getValue(nome)
 

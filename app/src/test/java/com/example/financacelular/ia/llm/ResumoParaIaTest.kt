@@ -128,7 +128,7 @@ class ResumoParaIaTest {
 
     @Test fun mesAbertoDiferenteDeHojeNaoDizAteHojeNemPreve() {
         val r = ResumoParaIa.montar(completos().copy(mesAtual = YearMonth.of(2026, 10))).frase
-        assertTrue(r, "\nOutubro: gastos R$ 1.100; ganhos R$ 0; faltam R$ 1.100.\n" in r)
+        assertTrue(r, "\nOutubro: gastos R$ 1.100; ganhos R$ 0; gastou R$ 1.100 a mais do que ganhou.\n" in r)
         assertTrue(r, "Categorias em outubro (média de agosto a setembro):" in r)
     }
 }

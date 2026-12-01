@@ -135,8 +135,8 @@ class FerramentasContratoCincoTest {
         )
         assertEquals(
             "Investimentos: R$ 10.000 no total\n" +
-                "- CDB (Renda fixa) R$ 8.000, em 02/05\n" +
-                "- PETR4 (Ações) R$ 2.000, em 03/11\n" +
+                "- CDB (Renda fixa) R$ 8.000, aplicado em 02/05\n" +
+                "- PETR4 (Ações) R$ 2.000, aplicado em 03/11\n" +
                 "Por tipo: Renda fixa R$ 8.000 (80%); Ações R$ 2.000 (20%)\n" +
                 "Aportes por mês: maio R$ 8.000; novembro R$ 2.000",
             aprovado(Planejamento.investimentosDetalhados(dados(investimentos = i))),
