@@ -68,6 +68,14 @@ _TEMPO_PASSADO = re.compile(r"m[eê]s passado|(este|esse|neste|nesse) m[eê]s|no
                             re.IGNORECASE)
 # concordar com o que a pessoa achou ("está lá em cima") sem um dado que diga isso
 _AVALIA = re.compile(r"\b(l[aá] em cima|est[aá] (muito )?(alto|alta|baixo|baixa|caro|cara|barato|barata))\b", re.IGNORECASE)
+_INGLES = re.compile(r"\b(else|anything|something|the|and|you|your|please|sorry|thanks|however|also)\b", re.IGNORECASE)
+_TERCEIRA_PESSOA = re.compile(r"\ba pessoa\b|\bo usu[aá]rio\b", re.IGNORECASE)
+# o app não manda aviso, lembrete nem arquivo pelo chat
+_PROMESSA = re.compile(r"(?<!n[aã]o )\b(vou|irei|posso) (te |lhe )?(avisar|lembrar|notificar|enviar|mandar)\b"
+                       r"|\bque eu (te |lhe )?(avise|lembre|notifique|envie|mande)\b|\b(avisarei|lembrarei|enviarei)\b|\bte aviso\b",
+                       re.IGNORECASE)
+_MOTIVO = re.compile(r"\bporque\b|\bpor causa\b|\bpor conta d|\bdevido a|\bem raz[aã]o d|\bpor fatores\b", re.IGNORECASE)
+_NAO_MOSTRA_PORQUE = re.compile(r"\bn[aã]o (\w+ ){0,3}porque\b", re.IGNORECASE)
 _BORDAO = re.compile(r"\b(deseja|quer) ver mais detalhes", re.IGNORECASE)
 _JA_ACONTECEU = re.compile(r"\b(economizou|caiu|reduziu|diminuiu|ficou)\b", re.IGNORECASE)
 # numa conversa sem consulta, falar do que a pessoa tem ou fez é inventar
@@ -332,6 +340,12 @@ def avaliar(resposta, citaveis, mes_atual, ano, obrigatorio=None, nomes=(), livr
         return "cada"
     if _AVALIA.search(resposta) and not _AVALIA.search(trazido):
         return "afirmacao"
+    if any(m.group(0).lower() not in trazido.lower() for m in _INGLES.finditer(resposta)):
+        return "ingles"
+    if _TERCEIRA_PESSOA.search(resposta):
+        return "pessoa"
+    if _PROMESSA.search(resposta):
+        return "promessa"
     if gr.tem_valor_por_extenso(resposta):
         return "extenso"
     if gr._PRIMEIRA_PESSOA.search(resposta):
@@ -578,6 +592,9 @@ class _Conversa:
             if sem_dados and (self._cita_nomes(t) or _SOBRE_A_PESSOA.search(t) or _TEMPO_PASSADO.search(t)):
                 return False
             if tipo != "leve" and tipo != "sem_dado" and _USO_DO_APP.search(t):
+                return False
+            # só a dúvida geral explica causas; nas outras o "porque" era inventado
+            if tipo != "geral" and _MOTIVO.search(_NAO_MOSTRA_PORQUE.sub("", t)):
                 return False
             if chamada is not None and chamada["f"] == "simular" and _JA_ACONTECEU.search(t):
                 return False

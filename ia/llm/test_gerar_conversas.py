@@ -636,3 +636,56 @@ def test_toda_duvida_geral_tem_ficha():
     assert len(gc.FICHAS) >= 8
     for assunto, pontos in gc.FICHAS.items():
         assert assunto and len(pontos.split("\n")) >= 3
+
+
+# ---------------------------------------------------------------- correções da quinta amostra
+
+DADO = [fato("Em novembro: R$ 900.", [("2026-11", "reais", "900")])]
+
+
+@pytest.mark.parametrize("resposta,motivo", [
+    ("Até mais! Deseja ajustar algo else?", "ingles"),
+    ("Thanks, até mais!", "ingles"),
+    ("A pessoa guardou parte do que ganhou nesse período.", "pessoa"),
+    ("O usuário pode conferir a fatura.", "pessoa"),
+    ("Vou avisar você assim que tiver novidades sobre a agenda.", "promessa"),
+    ("Você quer que eu envie a fatura de qual cartão?", "promessa"),
+    ("Posso te lembrar de pagar a luz.", "promessa"),
+    ("Te aviso quando a fatura fechar.", "promessa"),
+])
+def test_erros_da_quinta_amostra_sao_recusados(resposta, motivo):
+    assert gc.avaliar(resposta, DADO, "2026-11", 2026, livre=True) == motivo
+
+
+@pytest.mark.parametrize("resposta", [
+    "Não posso te avisar, mas a agenda mostra as tarefas.",
+    "Anote para lembrar de pagar a luz.",
+    "Posso informar o que está na agenda.",
+])
+def test_frases_parecidas_continuam_valendo(resposta):
+    assert gc.avaliar(resposta, DADO, "2026-11", 2026, livre=True) is None
+
+
+def test_palavra_em_ingles_vale_quando_vem_dos_dados():
+    dados = [fato("Maior item: The Body Shop.", [])]
+    assert gc.avaliar("O maior item foi na The Body Shop.", dados, "2026-11", 2026) is None
+
+
+@pytest.mark.parametrize("tipo,fala", [
+    ("consulta", "Em outubro foram R$ 320 em Lazer porque você saiu mais."),
+    ("consulta", "Em outubro foram R$ 320 em Lazer, por causa das festas."),
+    ("leve", "O Bitcoin está caindo por fatores de mercado, mas os dados não mostram o motivo exato."),
+    ("leve", "Isso acontece devido ao mercado."),
+])
+def test_motivo_inventado_e_recusado(tipo, fala):
+    assert gerar([tipo], Professor(assistente=lambda p: fala)) is None
+
+
+@pytest.mark.parametrize("tipo,fala", [
+    ("leve", "Os dados não mostram porque isso aconteceu."),
+    ("leve", "Não sei dizer o porquê."),
+    ("geral", "Vale guardar um pouco porque imprevistos acontecem."),
+])
+def test_explicar_conceito_ou_dizer_que_nao_sabe_continua_valendo(tipo, fala):
+    assert gerar([tipo], Professor(assistente=lambda p: fala)) is not None
+
