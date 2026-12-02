@@ -192,3 +192,112 @@ def test_exportar_adaptador_gera_base_uma_vez_e_o_adaptador(tmp_path, monkeypatc
     comandos.clear()
     ex.exportar_adaptador(lora, adaptador, base)  # a base não é refeita; o adaptador sim
     assert len(comandos) == 1 and "convert_lora_to_gguf.py" in comandos[0][1]
+
+
+# ---------------------------------------------------------------- contrato 5: conversa inteira, perda só nas falas da IA
+
+class TokComPosicoes(TokFalso):
+    """TokFalso que também diz de onde saiu cada token; "ab" vira um token só, para atravessar fronteiras."""
+    def __call__(self, texto, add_special_tokens=False, return_offsets_mapping=False):
+        ids, posicoes, i = [], [], 0
+        while i < len(texto):
+            for pedaco, numero in ((tl.FIM_DE_TURNO, 9999), ("ab", 8888)):
+                if texto.startswith(pedaco, i):
+                    ids.append(numero)
+                    posicoes.append((i, i + len(pedaco)))
+                    i += len(pedaco)
+                    break
+            else:
+                ids.append(ord(texto[i]))
+                posicoes.append((i, i + 1))
+                i += 1
+        saida = {"input_ids": ids}
+        if return_offsets_mapping:
+            saida["offset_mapping"] = posicoes
+        return saida
+
+
+def test_conversa_so_conta_a_perda_nas_partes_da_ia():
+    partes = [["P:", False], ["oi", True], ["u:", False], ["x" + tl.FIM_DE_TURNO, True]]
+    ids, labels = tl.tokenizar_conversa(TokComPosicoes(), partes, contexto=100)
+    assert ids == [80, 58, 111, 105, 117, 58, 120, 9999]
+    assert labels == [-100, -100, 111, 105, -100, -100, 120, 9999]
+
+
+def test_a_conversa_e_tokenizada_inteira_como_no_app():
+    # "a" no fim de uma parte e "b" no começo da outra formam um token: vale o texto inteiro, e ele não é treinado
+    ids, labels = tl.tokenizar_conversa(TokComPosicoes(), [["xa", False], ["bc", True]], contexto=100)
+    assert ids == [120, 8888, 99] and labels == [-100, -100, 99]
+
+
+def test_conversa_maior_que_o_contexto_ou_sem_fala_da_ia_fica_de_fora():
+    tok = TokComPosicoes()
+    assert tl.tokenizar_conversa(tok, [["x" * 10, False], ["y" * 5, True]], contexto=14) is None
+    assert tl.tokenizar_conversa(tok, [["x" * 10, False], ["y" * 5, True]], contexto=15) is not None
+    assert tl.tokenizar_conversa(tok, [["xx", False]], contexto=15) is None
+
+
+def test_conjunto_aceita_conversas_e_exemplos_antigos():
+    lista, descartados = tl.tokenizar_conjunto(
+        TokComPosicoes(), [{"partes": [["p", False], ["r", True]]}, {"prompt": "p", "saida": "s"},
+                           {"partes": [["z" * 2000, True]]}], contexto=50)
+    assert len(lista) == 2 and descartados == 1
+
+
+def _grava_conversas(pasta, cenarios):
+    linhas = [json.dumps({"id": i, "cenario": c, "partes": [["p%d" % i, False], ["r", True]]})
+              for i, c in enumerate(cenarios)]
+    (pasta / "conversas5.jsonl").write_text("\n".join(linhas) + "\n", encoding="utf-8")
+
+
+def test_contrato5_separa_validacao_por_pessoa(tmp_path):
+    cenarios = [c for c in range(200) for _ in range(3)]
+    _grava_conversas(tmp_path, cenarios)
+    treino, valid = tl.carregar_dados(dir_dados=tmp_path, contrato=5)
+    pessoas_t, pessoas_v = {x["cenario"] for x in treino}, {x["cenario"] for x in valid}
+    assert pessoas_v and not pessoas_t & pessoas_v and len(treino) + len(valid) == 600
+    assert 0.02 <= len(valid) / 600 <= 0.08
+    assert [x["id"] for x in treino][:20] != sorted(x["id"] for x in treino)[:20]  # embaralhou
+    assert tl.carregar_dados(dir_dados=tmp_path, contrato=5) == (treino, valid)
+    assert [len(v) for v in tl.carregar_dados(5, 2, tmp_path, contrato=5)] == [5, 2]
+
+
+def test_contrato5_usa_contexto_maior_e_lote_pequeno():
+    assert tl.CONTEXTOS == {4: 1024, 5: 3072}
+    assert tl.config_de("Qwen3.5-2B", 4) == (2, 8, True)
+    lote, acum, checkpointing = tl.config_de("Qwen3.5-2B", 5)
+    assert lote == 1 and lote * acum == 16 and checkpointing
+
+
+def test_dry_run_do_contrato5(tmp_path, monkeypatch):
+    import transformers
+    _grava_conversas(tmp_path, [c for c in range(100)])
+
+    class Tok(TokComPosicoes):
+        pad_token_id, eos_token_id = 0, 1
+
+    monkeypatch.setattr(tl, "GERADOS", tmp_path)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: Tok())
+    monkeypatch.setattr(tl, "_SEM_GPU", True)
+    ditas = []
+    tl.treinar("Qwen3.5-2B", tmp_path / "saida", dry_run=True, contrato=5, log=ditas.append)
+    assert "[dry-run] ok" in ditas[-1] and "lote 1 x 16" in ditas[-1]
+
+
+def test_precisao_dos_pesos_escolhida_na_linha_de_comando(monkeypatch, tmp_path):
+    vistos = {}
+    monkeypatch.setattr(tl, "treinar", lambda *a, **k: vistos.update(k))
+    tl.main(["--base", "Qwen3.5-2B", "--saida", str(tmp_path), "--contrato", "5", "--bits", "16"])
+    assert vistos["contrato"] == 5 and vistos["bits"] == 16
+    tl.main(["--base", "0.6B", "--saida", str(tmp_path)])
+    assert vistos["contrato"] == 4 and vistos["bits"] == 4
+
+
+
+def test_precisao_da_conta_segue_a_placa(tmp_path, monkeypatch):
+    # a RTX 4050 do dono (arquitetura 8) faz bf16; a T4 do Kaggle (arquitetura 7) só fp16
+    assert tl.precisao_da_conta(8) == {"bf16": True, "fp16": False}
+    assert tl.precisao_da_conta(7) == {"bf16": False, "fp16": True}
+    monkeypatch.setattr(tl, "_SEM_GPU", True)
+    a = tl.montar_args(tmp_path, 1, 16, 4608, contrato=5)
+    assert a.bf16 and not a.fp16

@@ -222,17 +222,19 @@ def cita_papeis(fatos):
 # ---------------------------------------------------------------- llama-server
 
 class Servidor:
-    def __init__(self, modelo, porta=PORTA, adaptador=None):
+    def __init__(self, modelo, porta=PORTA, adaptador=None, contexto=2048):
         assert porta != 8081, "8081 é do professor"
         self.url = "http://127.0.0.1:%d" % porta
         self.modelo, self.porta, self.proc = Path(modelo), porta, None
         self.adaptador = adaptador
+        self.contexto = contexto
 
     def __enter__(self):
         GERADOS.mkdir(parents=True, exist_ok=True)
         log = open(GERADOS / ("avaliacao-servidor-%d.log" % self.porta), "w", encoding="utf-8")
         self.proc = subprocess.Popen(
-            [str(SERVIDOR), "-m", str(self.modelo), "-ngl", "99", "-c", "2048", "-np", "1", "--port", str(self.porta)]
+            [str(SERVIDOR), "-m", str(self.modelo), "-ngl", "99", "-c", str(self.contexto), "-np", "1", "--port",
+             str(self.porta)]
             + (["--lora", str(self.adaptador)] if self.adaptador else []),
             stdout=log, stderr=subprocess.STDOUT)
         limite = time.time() + 180

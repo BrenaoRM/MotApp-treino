@@ -1,9 +1,12 @@
-"""QLoRA (4 bits) de um Qwen3 para o assistente do MotApp: um modelo só, treinado com plano + resposta misturados.
+"""LoRA de um Qwen3 para o assistente do MotApp, com os pesos em 4 ou 16 bits (--bits).
 
     python treinar_lora.py --base 0.6B --saida modelos/lora/rapida [--passos N --max-exemplos N]
+    python treinar_lora.py --base Qwen3.5-2B --contrato 5 --bits 16 --saida modelos/lora/c5
 
-- Os `prompt` dos dados já são ChatML cru (idêntico ao do app, sem bloco think): nenhum chat template é aplicado.
-- Texto = prompt + saida + "<|im_end|>"; a perda só conta em saida + <|im_end|> (o prompt fica com label -100).
+- Os textos dos dados já são ChatML cru (idêntico ao do app): nenhum chat template é aplicado.
+- Contrato 4 (plano + resposta misturados): texto = prompt + saida + "<|im_end|>"; a perda só conta em saida + <|im_end|>.
+- Contrato 5 (`conversas5.jsonl`): a conversa inteira, em `partes` [texto, treina]; a perda só conta nas partes da IA
+  (chamadas e falas). A validação são pessoas inventadas que não aparecem no treino.
 - Retomável: se existir `checkpoint-*` em --saida o treino continua do último. Guarda o melhor pela perda de validação.
 - Resultado final: `<saida>/final` (adaptador LoRA do melhor checkpoint). Se já existir, não faz nada.
 - Log: `<saida>/treino.log`.
@@ -12,6 +15,7 @@ import argparse
 import json
 import random
 import re
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -21,13 +25,21 @@ GERADOS = AQUI / "dados" / "gerados"
 BASES = AQUI / "modelos" / "base"
 FIM_DE_TURNO = "<|im_end|>"
 CONTEXTO = 1024
+CONTEXTOS = {4: CONTEXTO, 5: 3072}  # a maior conversa medida do contrato 5 tem cerca de 2.800 tokens
+VALIDACAO_A_CADA = 25  # contrato 5: 1 pessoa em cada 25 fica para a validação
 SEMENTE = 42
 EPOCAS = 2
 EVAL_LOTE = 2   # avaliação com lote pequeno: os logits de 152k de vocabulário ocupam muita VRAM
+LINHA_DA_MEDIDA = "[medida] %.2f s por passo, pico %.2f GB"  # lida pelo treinar_auto.py
 _SEM_GPU = False  # os testes de CPU ligam isto para construir os argumentos sem CUDA
 # base -> (lote por passo, acumulação, gradient checkpointing). Lote efetivo 16 em todos; ajustado à VRAM de 6 GB.
 CONFIG = {"0.6B": (8, 2, False), "1.7B": (4, 4, True), "4B": (1, 16, True), "Qwen3.5-2B": (2, 8, True),
           "Qwen3.5-4B": (1, 16, True)}
+
+
+def config_de(base, contrato):
+    """(lote, acumulação, gradient checkpointing). No contrato 5 as sequências são 3 vezes maiores: lote 1."""
+    return CONFIG[base] if contrato == 4 else (1, 16, True)
 
 
 def dir_base(base):
@@ -51,8 +63,13 @@ def misturar(*conjuntos, semente=SEMENTE):
     return todos
 
 
-def carregar_dados(max_exemplos=None, max_valid=None, dir_dados=GERADOS):
+def carregar_dados(max_exemplos=None, max_valid=None, dir_dados=GERADOS, contrato=4):
     dir_dados = Path(dir_dados)
+    if contrato == 5:
+        conversas = misturar(ler_jsonl(dir_dados / "conversas5.jsonl"))
+        valid = [c for c in conversas if c["cenario"] % VALIDACAO_A_CADA == 0]
+        treino = [c for c in conversas if c["cenario"] % VALIDACAO_A_CADA != 0]
+        return treino[:max_exemplos], valid[:max_valid]
     treino = misturar(ler_jsonl(dir_dados / "plano_treino.jsonl"), ler_jsonl(dir_dados / "resposta_treino.jsonl"))
     valid = misturar(ler_jsonl(dir_dados / "plano_valid.jsonl"), ler_jsonl(dir_dados / "resposta_valid.jsonl"))
     return treino[:max_exemplos], valid[:max_valid]
@@ -67,11 +84,33 @@ def tokenizar_exemplo(tokenizer, prompt, saida, contexto=CONTEXTO):
     return ids_prompt + ids_saida, [-100] * len(ids_prompt) + ids_saida
 
 
+def tokenizar_conversa(tokenizer, partes, contexto):
+    """
+    (input_ids, labels) da conversa tokenizada inteira, como o app a processa; um token conta na perda se começa numa
+    parte treinada. None se não couber no contexto ou se não sobrar nada para treinar.
+    """
+    trechos, inicio = [], 0
+    for texto, treina in partes:
+        if treina:
+            trechos.append((inicio, inicio + len(texto)))
+        inicio += len(texto)
+    saida = tokenizer("".join(t for t, _ in partes), add_special_tokens=False, return_offsets_mapping=True)
+    ids, labels, i = saida["input_ids"], [], 0
+    for token, (de, _) in zip(ids, saida["offset_mapping"]):
+        while i < len(trechos) and de >= trechos[i][1]:
+            i += 1
+        labels.append(token if i < len(trechos) and de >= trechos[i][0] else -100)
+    if len(ids) > contexto or all(x == -100 for x in labels):
+        return None
+    return ids, labels
+
+
 def tokenizar_conjunto(tokenizer, exemplos, contexto=CONTEXTO):
     """Lista de {"input_ids","labels"} e quantos exemplos ficaram de fora por passar do contexto."""
     out, descartados = [], 0
     for e in exemplos:
-        r = tokenizar_exemplo(tokenizer, e["prompt"], e["saida"], contexto)
+        r = tokenizar_conversa(tokenizer, e["partes"], contexto) if "partes" in e else \
+            tokenizar_exemplo(tokenizer, e["prompt"], e["saida"], contexto)
         if r is None:
             descartados += 1
         else:
@@ -107,15 +146,26 @@ def ultimo_checkpoint(saida):
     return str(max(cps)[1]) if cps else None
 
 
-def montar_args(saida, lote, acum, n_treino, passos=None):
+def mediana_da_segunda_metade(tempos):
+    """Tempo de um passo sem os primeiros, que ainda compilam e aquecem."""
+    return statistics.median(tempos[len(tempos) // 2:])
+
+
+def precisao_da_conta(arquitetura):
+    """bf16 a partir da arquitetura 8 (Ampere); antes disso, como a T4, só fp16."""
+    return {"bf16": arquitetura >= 8, "fp16": arquitetura < 8}
+
+
+def montar_args(saida, lote, acum, n_treino, passos=None, contrato=4, arquitetura=8):
     """TrainingArguments (transformers 5.x: warmup_steps fracionário, train_sampling_strategy no lugar de group_by_length)."""
     from transformers import TrainingArguments
     cada = passos_de_avaliacao(n_treino, lote, acum) if passos is None else max(1, passos // 2)
     return TrainingArguments(
-        output_dir=str(saida), per_device_train_batch_size=lote, per_device_eval_batch_size=EVAL_LOTE,
+        output_dir=str(saida), per_device_train_batch_size=lote,
+        per_device_eval_batch_size=EVAL_LOTE if contrato == 4 else 1,  # no contrato 5 cada sequência é 3 vezes maior
         gradient_accumulation_steps=acum, num_train_epochs=EPOCAS, max_steps=passos if passos else -1,
         learning_rate=2e-4, lr_scheduler_type="cosine", warmup_steps=0.03, weight_decay=0.0, optim="adamw_8bit",
-        bf16=True, logging_steps=10, eval_strategy="steps", eval_steps=cada, save_strategy="steps", save_steps=cada,
+        **precisao_da_conta(arquitetura), logging_steps=10, eval_strategy="steps", eval_steps=cada, save_strategy="steps", save_steps=cada,
         save_total_limit=2, load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False,
         train_sampling_strategy="group_by_length", dataloader_num_workers=0, report_to="none", seed=SEMENTE,
         remove_unused_columns=False, use_cpu=_SEM_GPU)
@@ -130,17 +180,18 @@ def _log_em(arquivo):
     return log
 
 
-def treinar(base, saida, passos=None, max_exemplos=None, max_valid=400, log=None, lote=None, acum=None, dry_run=False):
+def treinar(base, saida, passos=None, max_exemplos=None, max_valid=400, log=None, lote=None, acum=None, dry_run=False,
+            contrato=4, bits=4):
     saida = Path(saida)
     saida.mkdir(parents=True, exist_ok=True)
     log = log or _log_em(saida / "treino.log")
     if (saida / "final" / "adapter_config.json").exists() and passos is None:
         log("[treino] %s já treinado (%s), nada a fazer" % (base, saida / "final"))
         return
-    lote_padrao, acum_padrao, checkpointing = CONFIG[base]
+    lote_padrao, acum_padrao, checkpointing = config_de(base, contrato)
     lote, acum = lote or lote_padrao, acum or acum_padrao
     if dry_run:
-        return _dry_run(base, saida, lote, acum, max_exemplos, max_valid, log)
+        return _dry_run(base, saida, lote, acum, max_exemplos, max_valid, log, contrato)
     import unsloth  # noqa: F401  (precisa vir antes de transformers/peft)
     from unsloth import FastLanguageModel
     import torch
@@ -148,44 +199,45 @@ def treinar(base, saida, passos=None, max_exemplos=None, max_valid=400, log=None
 
     try:
         return _treinar_gpu(base, saida, passos, max_exemplos, max_valid, log, lote, acum, checkpointing, FastLanguageModel,
-                            torch, Trainer, TrainerCallback)
+                            torch, Trainer, TrainerCallback, contrato, bits)
     except torch.cuda.OutOfMemoryError:
         log("[treino] ERRO: sem memória na GPU (OOM) com base %s, lote %d x acumulação %d" % (base, lote, acum))
         sys.exit(3)
 
 
-def _dry_run(base, saida, lote, acum, max_exemplos, max_valid, log):
+def _dry_run(base, saida, lote, acum, max_exemplos, max_valid, log, contrato=4):
     """Tudo até o trainer.train(), sem GPU: tokenizador, dados, coletor e TrainingArguments."""
     global _SEM_GPU
     from transformers import AutoTokenizer
     _SEM_GPU = True
     tok = AutoTokenizer.from_pretrained(str(dir_base(base)))
-    treino_cru, valid_cru = carregar_dados(max_exemplos, max_valid, GERADOS)
-    treino, d1 = tokenizar_conjunto(tok, treino_cru)
-    valid, d2 = tokenizar_conjunto(tok, valid_cru)
+    treino_cru, valid_cru = carregar_dados(max_exemplos, max_valid, GERADOS, contrato)
+    treino, d1 = tokenizar_conjunto(tok, treino_cru, CONTEXTOS[contrato])
+    valid, d2 = tokenizar_conjunto(tok, valid_cru, CONTEXTOS[contrato])
     lote_ex = juntar_lote(treino[:lote], tok.pad_token_id or tok.eos_token_id)
-    args = montar_args(Path(saida) / "_dry", lote, acum, len(treino))
+    args = montar_args(Path(saida) / "_dry", lote, acum, len(treino), contrato=contrato)
     log("[dry-run] ok: %d treino (%d descartados), %d validação (%d descartados), lote %d x %d, avalia a cada %d passos, "
         "lote de exemplo %dx%d" % (len(treino), d1, len(valid), d2, lote, acum, args.eval_steps, len(lote_ex["input_ids"]),
                                    len(lote_ex["input_ids"][0])))
 
 
 def _treinar_gpu(base, saida, passos, max_exemplos, max_valid, log, lote, acum, checkpointing, FastLanguageModel, torch,
-                 Trainer, TrainerCallback):
-    caminho_base = dir_base(base)
-    log("[treino] base %s (%s), lote %d x acumulação %d, checkpointing %s, contexto %d, épocas %d" % (
-        base, caminho_base, lote, acum, checkpointing, CONTEXTO, EPOCAS))
+                 Trainer, TrainerCallback, contrato=4, bits=4):
+    caminho_base, contexto = dir_base(base), CONTEXTOS[contrato]
+    log("[treino] base %s (%s), lote %d x acumulação %d, checkpointing %s, contexto %d, épocas %d, %d bits, contrato %d" % (
+        base, caminho_base, lote, acum, checkpointing, contexto, EPOCAS, bits, contrato))
     modelo, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=str(caminho_base), max_seq_length=CONTEXTO, load_in_4bit=True, dtype=None)
+        model_name=str(caminho_base), max_seq_length=contexto, load_in_4bit=bits == 4, load_in_16bit=bits == 16,
+        dtype=None)
     tokenizer = getattr(tokenizer, "tokenizer", tokenizer)  # Qwen3.5 é multimodal: o unsloth devolve um processador
     modelo = FastLanguageModel.get_peft_model(
         modelo, r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
         use_gradient_checkpointing="unsloth" if checkpointing else False, random_state=SEMENTE)
 
-    treino_cru, valid_cru = carregar_dados(max_exemplos, max_valid, GERADOS)
-    treino, d1 = tokenizar_conjunto(tokenizer, treino_cru)
-    valid, d2 = tokenizar_conjunto(tokenizer, valid_cru)
+    treino_cru, valid_cru = carregar_dados(max_exemplos, max_valid, GERADOS, contrato)
+    treino, d1 = tokenizar_conjunto(tokenizer, treino_cru, contexto)
+    valid, d2 = tokenizar_conjunto(tokenizer, valid_cru, contexto)
     log("[treino] exemplos treino %d (descartados por contexto %d), validação %d (descartados %d)" % (
         len(treino), d1, len(valid), d2))
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
@@ -193,9 +245,17 @@ def _treinar_gpu(base, saida, passos, max_exemplos, max_valid, log, lote, acum, 
     def coletor(lote_):
         return {k: torch.tensor(v) for k, v in juntar_lote(lote_, pad_id).items()}
 
-    args = montar_args(saida, lote, acum, len(treino), passos)
+    args = montar_args(saida, lote, acum, len(treino), passos, contrato, torch.cuda.get_device_capability()[0])
+
+    tempos = []
 
     class Registro(TrainerCallback):
+        def on_step_begin(self, a, estado, controle, **kw):
+            self.inicio = time.time()
+
+        def on_step_end(self, a, estado, controle, **kw):
+            tempos.append(time.time() - self.inicio)
+
         def on_log(self, a, estado, controle, logs=None, **kw):
             if logs:
                 log("[passo %d/%d] %s" % (estado.global_step, estado.max_steps, json.dumps(logs)))
@@ -209,6 +269,8 @@ def _treinar_gpu(base, saida, passos, max_exemplos, max_valid, log, lote, acum, 
     destino = saida / ("final" if passos is None else "final-smoke")
     modelo.save_pretrained(str(destino))
     tokenizer.save_pretrained(str(destino))
+    if tempos:
+        log(LINHA_DA_MEDIDA % (mediana_da_segunda_metade(tempos), torch.cuda.max_memory_reserved() / 2 ** 30))
     log("[treino] concluído em %.0f min, melhor checkpoint %s (eval_loss %s), adaptador em %s" % (
         (time.time() - t0) / 60, trainer.state.best_model_checkpoint, trainer.state.best_metric, destino))
 
@@ -224,13 +286,16 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="monta dados, coletor e argumentos sem GPU e sai")
     ap.add_argument("--max-valid", type=int, default=400, help="exemplos de validação usados (padrão 400)")
     ap.add_argument("--dados", help="pasta com os jsonl (padrão dados/gerados)")
+    ap.add_argument("--contrato", type=int, choices=(4, 5), default=4, help="formato dos dados (padrão 4)")
+    ap.add_argument("--bits", type=int, choices=(4, 16), default=4, help="precisão dos pesos da base (padrão 4)")
     a = ap.parse_args(argv)
     if a.dados:
         global GERADOS
         GERADOS = Path(a.dados).resolve()
     if sys.stdout.encoding != "utf-8":
         sys.stdout.reconfigure(encoding="utf-8")
-    treinar(a.base, a.saida, a.passos, a.max_exemplos, a.max_valid, lote=a.lote, acum=a.acum, dry_run=a.dry_run)
+    treinar(a.base, a.saida, a.passos, a.max_exemplos, a.max_valid, lote=a.lote, acum=a.acum, dry_run=a.dry_run,
+            contrato=a.contrato, bits=a.bits)
 
 
 if __name__ == "__main__":
