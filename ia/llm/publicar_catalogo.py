@@ -87,9 +87,9 @@ def descrever(arquivo: Path, release: str, marca=None):
     return {"nome": nome, "url": BASE + release + "/" + nome, "sha256": sha, "bytes": arquivo.stat().st_size}, nome
 
 
-def montar(modelos, sequencia: int, chave):
+def montar(modelos, sequencia: int, chave, versao=None):
     """(json em bytes, assinatura DER)."""
-    corpo = json.dumps({"contrato": contrato.carregar()["contrato"], "sequencia": sequencia, "modelos": modelos},
+    corpo = json.dumps({"contrato": versao or contrato.carregar()["contrato"], "sequencia": sequencia, "modelos": modelos},
                        ensure_ascii=False, indent=1).encode("utf-8")
     return corpo, chave.sign(corpo, ec.ECDSA(hashes.SHA256()))
 
@@ -116,12 +116,14 @@ def main(argv=None, chave_em=CHAVE, saida=SAIDA, gguf=GGUF):
     ap.add_argument("--release", default="modelo-ia-v4", help="pré-lançamento que recebe os GGUF")
     ap.add_argument("--modos", default="INTELIGENTE", help="modos no catálogo (só os aprovados na avaliação)")
     ap.add_argument("--gguf", help="pasta dos GGUF (padrão: modelos/gguf ao lado deste script)")
+    ap.add_argument("--contrato", type=int, help="número do contrato do catálogo (padrão: o do contrato.json do app)")
+    ap.add_argument("--adaptador", help="nome do GGUF do adaptador, no lugar do padrão do modo")
     a = ap.parse_args(argv)
     gguf = Path(a.gguf or gguf)
     if a.criar_chave:
         print(criar_chave(chave_em))
         return
-    versao = contrato.carregar()["contrato"]
+    versao = a.contrato or contrato.carregar()["contrato"]
     saida = Path(saida)
     saida.mkdir(parents=True, exist_ok=True)
     arquivo_json = saida / ("catalogo-c%d.json" % versao)
@@ -129,6 +131,8 @@ def main(argv=None, chave_em=CHAVE, saida=SAIDA, gguf=GGUF):
     modelos, envios = [], []
     for modo in a.modos.split(","):
         arquivos, ram, tempo = MODOS[modo]
+        if a.adaptador:
+            arquivos = tuple((a.adaptador if ad else n, f, ad) for n, f, ad in arquivos)
         entradas = []
         for nome_local, fixa, adaptador in arquivos:
             release = fixa or a.release
@@ -147,7 +151,7 @@ def main(argv=None, chave_em=CHAVE, saida=SAIDA, gguf=GGUF):
                 entradas.append(entrada)
                 envios.append((local, nome, release))
         modelos.append({"modo": modo, "ramMinimaBytes": ram, "tempoLimiteMs": tempo, "arquivos": entradas})
-    corpo, assinatura = montar(modelos, anterior + 1, carregar_chave(chave_em))
+    corpo, assinatura = montar(modelos, anterior + 1, carregar_chave(chave_em), versao)
     arquivo_json.write_bytes(corpo)
     arquivo_sig = arquivo_json.with_suffix(".sig")
     arquivo_sig.write_bytes(assinatura)
